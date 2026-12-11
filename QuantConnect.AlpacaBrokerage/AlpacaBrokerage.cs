@@ -16,7 +16,8 @@
  * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
  * Modified by SigmaRail: open orders get back the Lean tag their client_order_id carries (AlpacaClientOrderId).
  * Modified by SigmaRail: an update whose tag is too long for a client_order_id fails, with nothing sent.
- * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs).
+ * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs),
+ *   and order operations wait for that; unreconciled, the reconnect is not reported.
 */
 
 using System;
@@ -284,6 +285,8 @@ namespace QuantConnect.Brokerages.Alpaca
                 if (client == _orderStreamingClient)
                 {
                     Log.Trace($"{nameof(StreamingClient_SocketClosed)}({client.GetStreamingClientName()}): order stream closed; blocking order operations until reconnect.");
+                    // SigmaRail: held until the reconnect's reconcile is done too (AlpacaBrokerage.Reconcile.cs)
+                    _ordersReconciledEvent.Reset();
                     _orderStreamReadyEvent.Reset();
                 }
                 _connected = false;
@@ -1262,7 +1265,7 @@ namespace QuantConnect.Brokerages.Alpaca
         /// Prevents REST order placement from racing a dead stream and losing
         /// subsequent fill events (issue #58).
         /// </summary>
-        private void ExecuteWhenReconnectedAndStreamLocked(string methodName, Action action)
+        private void ExecuteWhenReconnectedAndStreamLocked(string methodName, Action action, bool afterReconcile = true)
         {
             if (!_orderStreamReadyEvent.IsSet)
             {
@@ -1280,6 +1283,23 @@ namespace QuantConnect.Brokerages.Alpaca
                     return;
                 }
                 Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: order stream ready.");
+            }
+            // SigmaRail: an order operation also waits for the reconcile after a reconnect (AlpacaBrokerage.Reconcile.cs)
+            if (afterReconcile && !_ordersReconciledEvent.IsSet)
+            {
+                Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: waiting for the open orders to be reconciled...");
+                try
+                {
+                    if (!_ordersReconciledEvent.Wait(TimeSpan.FromMinutes(10), _cancellationTokenSource.Token))
+                    {
+                        Log.Error($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: open orders not reconciled after 10 minutes; skipping {methodName}.");
+                        return;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
             }
             _messageHandler.WithLockedStream(action);
         }
@@ -1326,9 +1346,15 @@ namespace QuantConnect.Brokerages.Alpaca
                                 Unsubscribe(symbols);
                                 Subscribe(symbols);
                             }
+                            // SigmaRail: the trade updates sent while the stream was down are lost, see AlpacaBrokerage.Reconcile.cs.
+                            // Unreconciled, the reconnect is not reported and order operations stay held: the loop tries again.
+                            if (!ReconcileOrders())
+                            {
+                                _reconnectionResetEvent.Set();
+                                continue;
+                            }
                             attempt = 0;
-                            // SigmaRail: the trade updates sent while the stream was down are lost, see AlpacaBrokerage.Reconcile.cs
-                            ReconcileOrders();
+                            _ordersReconciledEvent.Set();
                             // let consumers know we are reconnected, avoid lean killing us
                             OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Reconnect, "Reconnected", "Brokerage Reconnected"));
                         }
@@ -1360,6 +1386,7 @@ namespace QuantConnect.Brokerages.Alpaca
             _cancellationTokenSource?.Cancel();
             _cancellationTokenSource?.DisposeSafely();
             _orderStreamReadyEvent?.DisposeSafely();
+            _ordersReconciledEvent?.DisposeSafely();
 
             _tradingClient.DisposeSafely();
 

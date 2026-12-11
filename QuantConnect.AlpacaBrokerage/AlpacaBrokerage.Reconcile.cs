@@ -15,6 +15,7 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 using Alpaca.Markets;
 using QuantConnect.Util;
 using QuantConnect.Orders;
@@ -37,6 +38,19 @@ namespace QuantConnect.Brokerages.Alpaca
         private readonly ConcurrentDictionary<Guid, bool> _reportedReplaces = new();
 
         /// <summary>
+        /// How many times a reconcile is tried before the reconnect is given up and tried again by the reconnection loop
+        /// </summary>
+        private const int ReconcileAttempts = 3;
+
+        /// <summary>
+        /// Holds order operations from the moment the order stream drops until Lean's open orders are brought up to date
+        /// with Alpaca. The stream's own ready event is set as soon as it authorizes, before the reconcile runs: an order
+        /// placed then could reach Alpaca before the reconcile lists the open orders, and be reported a second time as an
+        /// order placed outside Lean, since its brokerage id is added only once Alpaca answers.
+        /// </summary>
+        private readonly ManualResetEventSlim _ordersReconciledEvent = new(initialState: true);
+
+        /// <summary>
         /// The trade updates Alpaca sent while the order stream was down are lost: Alpaca does not send them again. Lean calls
         /// <see cref="GetOpenOrders"/> only at start, so without this an order Alpaca canceled or filled meanwhile would stay
         /// working in Lean until the next restart.
@@ -45,57 +59,67 @@ namespace QuantConnect.Brokerages.Alpaca
         /// <see cref="HandleTradeUpdate"/> as the trade update Alpaca would have sent, so it is booked as a live update is:
         /// a replace Alpaca confirmed, the fills not yet booked, then a cancel, expiry or rejection. An open order at Alpaca
         /// that Lean does not hold is reported as an order placed outside Lean, as the stream reports one.
-        /// Runs with the stream's updates held, after a reconnect and before the reconnect is reported.
-        /// The legs of a combo share one Alpaca order and are left to the stream.
+        /// Runs with the stream's updates and Lean's order operations held, after a reconnect and before the reconnect is
+        /// reported. A failed read is tried again, up to <see cref="ReconcileAttempts"/> times; a replay already made is not
+        /// made again. The legs of a combo share one Alpaca order and are left to the stream.
         /// </summary>
-        internal void ReconcileOrders()
+        /// <returns>True when Lean's open orders are up to date with Alpaca; false when Alpaca could not be read.</returns>
+        internal bool ReconcileOrders()
         {
             if (_orderProvider == null)
             {
                 // a data queue handler has no orders
-                return;
+                return true;
             }
 
-            try
+            for (var attempt = 1; ; attempt++)
             {
-                ExecuteWhenReconnectedAndStreamLocked(nameof(ReconcileOrders), () =>
+                try
                 {
-                    foreach (var leanOrder in _orderProvider.GetOpenOrders())
+                    var done = false;
+                    ExecuteWhenReconnectedAndStreamLocked(nameof(ReconcileOrders), () =>
                     {
-                        if (leanOrder.GroupOrderManager != null || leanOrder.BrokerId.Count == 0)
-                        {
-                            continue;
-                        }
-                        try
-                        {
-                            ReconcileOrder(leanOrder);
-                        }
-                        catch (Exception ex)
-                        {
-                            OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ReconcileFailed",
-                                $"Could not bring the order {leanOrder.Id} up to date with Alpaca after the reconnect: {ex.Message}"));
-                        }
+                        ReconcileOpenOrders();
+                        done = true;
+                    }, afterReconcile: false);
+                    return done;
+                }
+                catch (Exception ex)
+                {
+                    var tryAgain = attempt < ReconcileAttempts;
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ReconcileFailed",
+                        $"Could not bring the open orders up to date with Alpaca after the reconnect (attempt {attempt} of {ReconcileAttempts}): {ex.Message}"));
+                    if (!tryAgain || _cancellationTokenSource.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(attempt)))
+                    {
+                        return false;
                     }
-
-                    var openAtAlpaca = _tradingClient.ListOrdersAsync(new ListOrdersRequest
-                    {
-                        OrderStatusFilter = OrderStatusFilter.Open,
-                        LimitOrderNumber = 500
-                    }).SynchronouslyAwaitTaskResult();
-                    foreach (var brokerageOrder in openAtAlpaca)
-                    {
-                        var known = _orderProvider.GetOrdersByBrokerageId(brokerageOrder.OrderId.ToString());
-                        if (known == null || known.Count == 0)
-                        {
-                            HandleTradeUpdate(new ReconciledTradeUpdate(TradeEvent.New, brokerageOrder));
-                        }
-                    }
-                });
+                }
             }
-            catch (Exception ex)
+        }
+
+        private void ReconcileOpenOrders()
+        {
+            foreach (var leanOrder in _orderProvider.GetOpenOrders())
             {
-                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ReconcileFailed",
-                    $"Could not bring the open orders up to date with Alpaca after the reconnect: {ex.Message}"));
+                if (leanOrder.GroupOrderManager != null || leanOrder.BrokerId.Count == 0)
+                {
+                    continue;
+                }
+                ReconcileOrder(leanOrder);
+            }
+
+            var openAtAlpaca = _tradingClient.ListOrdersAsync(new ListOrdersRequest
+            {
+                OrderStatusFilter = OrderStatusFilter.Open,
+                LimitOrderNumber = 500
+            }).SynchronouslyAwaitTaskResult();
+            foreach (var brokerageOrder in openAtAlpaca)
+            {
+                var known = _orderProvider.GetOrdersByBrokerageId(brokerageOrder.OrderId.ToString());
+                if (known == null || known.Count == 0)
+                {
+                    HandleTradeUpdate(new ReconciledTradeUpdate(TradeEvent.New, brokerageOrder));
+                }
             }
         }
 
@@ -137,7 +161,6 @@ namespace QuantConnect.Brokerages.Alpaca
                         Replay(TradeEvent.Canceled, brokerageOrder);
                         break;
                     case AlpacaMarket.OrderStatus.Expired:
-                    case AlpacaMarket.OrderStatus.DoneForDay:
                         ReplayFills(brokerageOrder);
                         Replay(TradeEvent.Expired, brokerageOrder);
                         break;
@@ -145,7 +168,8 @@ namespace QuantConnect.Brokerages.Alpaca
                         Replay(TradeEvent.Rejected, brokerageOrder);
                         break;
                     default:
-                        // still working: only fills can have been missed
+                        // still working, done for the day included (Alpaca works it again the next session, and the stream
+                        // sends nothing final for it): only fills can have been missed
                         ReplayFills(brokerageOrder);
                         break;
                 }

@@ -14,6 +14,7 @@
 */
 
 using System;
+using System.Threading;
 using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -51,6 +52,21 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         /// </summary>
         public Func<IEnumerable<JObject>> OpenOrders { get; set; }
 
+        /// <summary>
+        /// How long to wait before answering a request, from what it is; by default no wait
+        /// </summary>
+        public Func<StubRequest, TimeSpan> DelayBefore { get; set; } = _ => TimeSpan.Zero;
+
+        /// <summary>
+        /// How long to wait after a request has taken effect and before it is answered; by default no wait
+        /// </summary>
+        public Func<StubRequest, TimeSpan> DelayAfter { get; set; } = _ => TimeSpan.Zero;
+
+        /// <summary>
+        /// Whether to fail a request with a server error instead of answering it; by default none fails
+        /// </summary>
+        public Func<StubRequest, bool> Fail { get; set; } = _ => false;
+
         public StubAlpaca()
         {
             OpenOrders = () => Orders.Values.Where(order => (string)order["status"] is "new" or "accepted" or "partially_filled");
@@ -59,6 +75,18 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         }
 
         private (int, string) Answer(StubRequest request)
+        {
+            Thread.Sleep(DelayBefore(request));
+            if (Fail(request))
+            {
+                return (500, "{\"code\":50010000,\"message\":\"stub failure\"}");
+            }
+            var answer = Route(request);
+            Thread.Sleep(DelayAfter(request));
+            return answer;
+        }
+
+        private (int, string) Route(StubRequest request)
         {
             switch (request.Method, request.Path)
             {

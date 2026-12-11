@@ -16,6 +16,7 @@
 using System;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 using QuantConnect.Orders;
@@ -45,6 +46,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         private AlpacaBrokerage _brokerage;
         private ConcurrentQueue<object> _seen;
         private ManualResetEventSlim _reconnected;
+        private ManualResetEventSlim _disconnected;
 
         [SetUp]
         public void SetUp()
@@ -57,6 +59,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             _brokerage = new AlpacaBrokerage("PKSTUBKEY", "stub-secret", null, true, _orders, new SecurityProvider());
             _seen = new ConcurrentQueue<object>();
             _reconnected = new ManualResetEventSlim(false);
+            _disconnected = new ManualResetEventSlim(false);
             _brokerage.OrdersStatusChanged += (_, events) =>
             {
                 foreach (var orderEvent in events)
@@ -74,6 +77,10 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 if (message.Type == BrokerageMessageType.Reconnect)
                 {
                     _reconnected.Set();
+                }
+                if (message.Type == BrokerageMessageType.Disconnect)
+                {
+                    _disconnected.Set();
                 }
             };
             _brokerage.Connect();
@@ -102,6 +109,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         {
             var before = _seen.Count;
             _alpaca.DropStream();
+            Assert.IsTrue(_disconnected.Wait(TimeSpan.FromSeconds(10)), "the brokerage saw the stream drop");
             whileDown();
             Assert.IsTrue(_reconnected.Wait(TimeSpan.FromSeconds(30)), "the brokerage reconnected");
             var after = _seen.Skip(before).ToList();
@@ -204,6 +212,74 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             AverageFillPrice = 195.5m,
             OrderType = OrderType.Stop,
         };
+
+        [Test]
+        public void AnOrderPlacedDuringTheOutageIsOneLeanOrder()
+        {
+            // the order reaches Alpaca before the reconcile lists the open orders, and its answer comes after
+            _alpaca.DelayAfter = request => request.Method == "POST" ? TimeSpan.FromSeconds(2) : TimeSpan.Zero;
+            _alpaca.DelayBefore = request => request is { Method: "GET", Path: "/v2/orders" } ? TimeSpan.FromMilliseconds(500) : TimeSpan.Zero;
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:exit|0000000000ff");
+            _orders.Add(order);
+            Task<bool> placing = null;
+
+            AfterReconnect(() => placing = Task.Run(() => _brokerage.PlaceOrder(order)));
+            Assert.IsTrue(placing.Wait(TimeSpan.FromSeconds(30)), "the held order was placed");
+
+            Assert.AreEqual(1, _alpaca.Orders.Count, "one order reached Alpaca");
+            var id = _alpaca.Orders.Keys.Single().ToString();
+            Assert.AreEqual(id, order.BrokerId.Single());
+            var holders = _orders.GetOrdersByBrokerageId(id).Select(leanOrder => leanOrder.Id).ToList();
+            Assert.AreEqual(new List<int> { order.Id }, holders, $"one Lean order holds the Alpaca order; held by {string.Join(", ", holders)}");
+            Assert.AreEqual(1, _orders.GetOrders(_ => true).Count());
+        }
+
+        [Test]
+        public void AnOrderDoneForTheDayStaysWorking()
+        {
+            var order = PlaceStop("v3:attach_stop:ord-5");
+            var id = Guid.Parse(order.BrokerId.Single());
+
+            var events = AfterReconnect(() => _alpaca.Change(id, "done_for_day"));
+
+            CollectionAssert.IsEmpty(events.Where(orderEvent => orderEvent.OrderId == order.Id));
+            Assert.AreEqual(OrderStatus.Submitted, order.Status);
+        }
+
+        [Test]
+        public void AFailedReadIsTriedAgainBeforeTheReconnectIsReported()
+        {
+            var order = PlaceStop("v3:exit|0000000000ee");
+            var id = Guid.Parse(order.BrokerId.Single());
+            var failures = 2;
+
+            var events = AfterReconnect(() =>
+            {
+                _alpaca.Change(id, "canceled");
+                _alpaca.Fail = request => request.Method == "GET" && request.Path == $"/v2/orders/{id}" && Interlocked.Decrement(ref failures) >= 0;
+            });
+
+            Assert.AreEqual(OrderStatus.Canceled, events.Single(orderEvent => orderEvent.OrderId == order.Id).Status);
+        }
+
+        [Test]
+        public void WhileAlpacaCannotBeReadTheReconnectIsNotReported()
+        {
+            var order = PlaceStop("v3:exit|0000000000dd");
+            var id = Guid.Parse(order.BrokerId.Single());
+            var unreadable = true;
+            _alpaca.Fail = request => Volatile.Read(ref unreadable) && request.Method == "GET" && request.Path == $"/v2/orders/{id}";
+            _alpaca.DropStream();
+            Assert.IsTrue(_disconnected.Wait(TimeSpan.FromSeconds(10)), "the brokerage saw the stream drop");
+            _alpaca.Change(id, "canceled");
+
+            Assert.IsFalse(_reconnected.Wait(TimeSpan.FromSeconds(12)), "no reconnect is reported while the orders can't be read");
+            Assert.AreEqual(OrderStatus.Submitted, order.Status);
+            Volatile.Write(ref unreadable, false);
+
+            Assert.IsTrue(_reconnected.Wait(TimeSpan.FromSeconds(60)), "the reconnect is reported once they can");
+            Assert.AreEqual(OrderStatus.Canceled, order.Status);
+        }
 
         [Test]
         public void AnOrderStillWorkingGetsNoEvent()
