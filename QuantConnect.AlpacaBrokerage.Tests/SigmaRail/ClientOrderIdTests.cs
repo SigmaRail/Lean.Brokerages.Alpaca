@@ -176,10 +176,10 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 
         [TestCase(422, "{\"code\":42210000,\"message\":\"qty must be > 0\"}", "qty must be > 0")]
         [TestCase(403, "{\"code\":40310000,\"message\":\"insufficient buying power\"}", "insufficient buying power")]
-        public void AnOrderAlpacaRefusesEndsInvalidWithoutALookup(int status, string body, string reason)
+        public void AnOrderAlpacaRefusesEndsInvalidAndNeverStopsTheAlgorithm(int status, string body, string reason)
         {
-            // #916: a definite refusal means Alpaca didn't take the order, so it isn't looked up and nothing waits. A lookup
-            // that then failed would stop the algorithm over an order Alpaca refused: lookups fail here, so one would show.
+            // #916: Alpaca refused the order, so a lookup that then fails doesn't stop the algorithm: the order ends Invalid,
+            // with a warning that Alpaca couldn't be asked. The lookups fail here.
             _alpaca.Refuse = request => request is { Method: "POST", Path: "/v2/orders" } ? (status, body) : null;
             _alpaca.Fail = request => request.Path == "/v2/orders:by_client_order_id";
             var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-10");
@@ -188,15 +188,33 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 
             Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
             StringAssert.Contains(reason, _events.Last().Message);
-            Assert.AreEqual(0, Lookups(), "a refused order isn't looked up");
+            Assert.AreEqual(3, Lookups(), "a refused order is still looked up, in case the refusal was of a resend");
             Assert.IsFalse(_messages.Any(message => message.Type == BrokerageMessageType.Error), "the algorithm keeps running");
+            var warning = _messages.Single(message => message.Type == BrokerageMessageType.Warning && message.Code == "OrderRefusedUnconfirmed");
+            StringAssert.Contains(reason, warning.Message);
         }
 
         [Test]
-        public void AnOrderRefusedAsARepeatedClientOrderIdIsLookedUp()
+        public void AnOrderAlpacaRefusesAndHasNotEndsInvalidWithoutWaiting()
+        {
+            // #916: after a refusal, one not-found answer stands: no 2 s wait for a slow request under the stream lock.
+            _alpaca.Refuse = request => request is { Method: "POST", Path: "/v2/orders" }
+                ? (422, "{\"code\":42210000,\"message\":\"qty must be > 0\"}")
+                : null;
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-13");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
+            Assert.AreEqual(1, Lookups());
+        }
+
+        [TestCase("client_order_id must be unique")]
+        [TestCase("duplicate order")]
+        public void AnOrderRefusedAsARepeatIsLookedUpWhateverTheRefusalSays(string refusal)
         {
             // The client resends a request whose answer it lost (a timed-out socket, a 503), and Alpaca refuses the resend
-            // as a repeated client_order_id although it took the first: that refusal doesn't say Alpaca hasn't the order.
+            // although it took the first. Its words for that refusal aren't verified, so no wording is relied on.
             _alpaca.Refuse = request =>
             {
                 if (request is not { Method: "POST", Path: "/v2/orders" })
@@ -207,7 +225,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 var taken = StubAlpaca.Order(Guid.NewGuid(), (string)sent["client_order_id"], (string)sent["symbol"],
                     (string)sent["qty"], (string)sent["side"], (string)sent["type"], stopPrice: (string)sent["stop_price"]);
                 _alpaca.Orders[(Guid)taken["id"]] = taken;
-                return (422, "{\"code\":40010001,\"message\":\"client_order_id must be unique\"}");
+                return (422, "{\"code\":40010001,\"message\":\"" + refusal + "\"}");
             };
             var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-11");
 

@@ -37,9 +37,9 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    `client_order_id`: if Alpaca holds it, it is Submitted under Alpaca's id; it ends Invalid only if Alpaca answers
    not-found twice, 2 s apart. If Alpaca can't be asked (three failed lookups), the order's state is unknown: the
    brokerage sends an Error message (`OrderStateUnknown`), which stops the algorithm, and leaves the order as it is.
-   A definite refusal, a 4xx answer such as 422 or 403, isn't looked up: the order ends Invalid at once. A 408, a 429
-   and a refusal of the `client_order_id` as a repeat (the client's resend of a request whose answer it lost) are
-   looked up.
+   A refusal, a 4xx answer such as 422 or 403 (not a 408 or 429), is looked up too, since it may be of the client's
+   resend of a request Alpaca took, but one not-found answer stands, with no wait, and if Alpaca can't be asked the
+   order ends Invalid with a warning (`OrderRefusedUnconfirmed`) instead of stopping the algorithm.
 8. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
    false (an update or a cancel).
 
