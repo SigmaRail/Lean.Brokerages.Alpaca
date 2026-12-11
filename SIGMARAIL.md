@@ -21,13 +21,17 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    The brokerage now needs no QuantConnect account, token or network call.
 3. The `alpaca-api-url` config key moves every Alpaca address to one host, for tests against a stub of Alpaca.
    It takes only a host on this machine or a container beside it. Empty, the brokerage uses Alpaca's own addresses.
-4. Each order and replace sends `client_order_id = {Lean tag}|{12-hex nonce}` (`AlpacaClientOrderId`). A tag
-   over 115 characters fails the order or the replace; nothing is sent.
+4. Each order and replace sends `client_order_id = {Lean tag}|{12-hex nonce}` (`AlpacaClientOrderId`), the tag
+   empty for an untagged order. A tag over 115 characters fails the order or the replace; nothing is sent.
 5. Open orders read from Alpaca get back the tag their `client_order_id` carries.
 6. After the order stream reconnects, Lean's open orders are brought up to date with Alpaca: the replaces, fills,
    cancels, expiries and rejections whose trade updates were lost while it was down reach Lean as order events
-   (`AlpacaBrokerage.Reconcile.cs`). Order operations wait for it. A failed read is tried again; while Alpaca can't
-   be read, the reconnect is not reported.
+   (`AlpacaBrokerage.Reconcile.cs`). Lean's own orders are known by their `client_order_id`, so an order whose call
+   is in flight is never taken for one placed outside Lean, and the call reads its order back if the stream dropped
+   meanwhile. A failed read is tried again. The reconnect is reported only once the open orders could be listed and
+   the stream stayed up through the reconcile.
+7. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
+   false (an update or a cancel).
 
 The tests for these are in `QuantConnect.AlpacaBrokerage.Tests/SigmaRail/`, category `SigmaRailOffline`.
 They need no Alpaca account. `.github/workflows/sigmarail.yml` runs them, and fails if a QuantConnect
