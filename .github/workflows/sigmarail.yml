@@ -1,0 +1,51 @@
+name: SigmaRail build and offline tests
+
+# Builds the brokerage against SigmaRail/Lean checked out beside it, as the LEAN image
+# workflow does, and runs the tests that need no Alpaca account. Upstream's workflow
+# (gh-actions.yml) runs only on master and needs QuantConnect's runner and secrets.
+
+on:
+  push:
+    branches: [SigmaRail/master]
+  pull_request:
+    branches: [SigmaRail/master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out SigmaRail/Lean beside it
+        uses: actions/checkout@v4
+        with:
+          repository: SigmaRail/Lean
+          ref: SigmaRail/master
+          path: Lean
+
+      - name: Move Lean beside this repository
+        run: rm -rf ../Lean && mv Lean ../Lean
+
+      - name: Set up .NET SDK 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: No QuantConnect license check
+        run: |
+          if grep -rn -E 'ValidateSubscription|modules/license' --include='*.cs' QuantConnect.AlpacaBrokerage; then
+            echo "A QuantConnect license check is in the brokerage again; see SIGMARAIL.md."
+            exit 1
+          fi
+
+      - name: Build
+        run: dotnet build -c Release /v:quiet /p:WarningLevel=1 QuantConnect.AlpacaBrokerage.Tests/QuantConnect.AlpacaBrokerage.Tests.csproj
+
+      - name: Tests that need no Alpaca account
+        run: >
+          dotnet test QuantConnect.AlpacaBrokerage.Tests/bin/Release/QuantConnect.Brokerages.Alpaca.Tests.dll
+          --filter "TestCategory=SigmaRailOffline|FullyQualifiedName~AlpacaBrokerageFactoryTests|FullyQualifiedName~Tests.AlpacaBrokerageContingentOrdersTests"
