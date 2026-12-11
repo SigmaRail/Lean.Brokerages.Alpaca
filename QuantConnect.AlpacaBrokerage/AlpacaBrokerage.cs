@@ -16,8 +16,9 @@
  * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
  * Modified by SigmaRail: open orders get back the Lean tag their client_order_id carries (AlpacaClientOrderId).
  * Modified by SigmaRail: an update whose tag is too long for a client_order_id fails, with nothing sent.
- * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs),
- *   and order operations wait for that; unreconciled, the reconnect is not reported.
+ * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs);
+ *   unreconciled, or dropped again meanwhile, the reconnect is not reported. Lean's own orders are known by client_order_id,
+ *   and a call the stream dropped during reads its order back. A held order call that times out ends Invalid or false.
 */
 
 using System;
@@ -279,14 +280,17 @@ namespace QuantConnect.Brokerages.Alpaca
         private void StreamingClient_SocketClosed(IStreamingClient client)
         {
             Log.Trace($"{nameof(StreamingClient_SocketClosed)}({client.GetStreamingClientName()}): SocketClosed");
+            if (client == _orderStreamingClient)
+            {
+                // SigmaRail: the trade updates of calls in flight may be lost (AlpacaBrokerage.Reconcile.cs)
+                Interlocked.Increment(ref _orderStreamDrops);
+            }
             if (_connected)
             {
                 // Order-stream-specific: gate PlaceOrder/UpdateOrder/CancelOrder while the stream is down.
                 if (client == _orderStreamingClient)
                 {
                     Log.Trace($"{nameof(StreamingClient_SocketClosed)}({client.GetStreamingClientName()}): order stream closed; blocking order operations until reconnect.");
-                    // SigmaRail: held until the reconnect's reconcile is done too (AlpacaBrokerage.Reconcile.cs)
-                    _ordersReconciledEvent.Reset();
                     _orderStreamReadyEvent.Reset();
                 }
                 _connected = false;
@@ -666,13 +670,15 @@ namespace QuantConnect.Brokerages.Alpaca
 
             try
             {
-                ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
+                var drops = OrderStreamDrops;
+                var placed = ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
                 {
                     var holdingQuantity = _securityProvider.GetHoldingsQuantity(order.Symbol);
                     var isPlaceCrossOrder = TryCrossZeroPositionOrder(order, holdingQuantity);
                     if (isPlaceCrossOrder == null)
                     {
                         var orderRequest = order.CreateAlpacaOrder(order.AbsoluteQuantity, _symbolMapper, order.Type);
+                        RememberClientOrderId(orderRequest.ClientOrderId, order);
                         var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
                         if (response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
                         {
@@ -682,8 +688,14 @@ namespace QuantConnect.Brokerages.Alpaca
                         order.BrokerId.Add(response.OrderId.ToString());
 
                         OnOrderEvent(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, $"{nameof(AlpacaBrokerage)} Order Event") { Status = Orders.OrderStatus.Submitted });
+                        ReconcileIfStreamDropped(drops, [order]);
                     }
                 });
+                if (!placed)
+                {
+                    // SigmaRail: a held order that was never sent ends, rather than stay New in Lean
+                    OnOrderEvent(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, $"{nameof(AlpacaBrokerage)}: the order stream did not come back; the order was not sent") { Status = Orders.OrderStatus.Invalid });
+                }
             }
             catch (Exception ex)
             {
@@ -704,7 +716,8 @@ namespace QuantConnect.Brokerages.Alpaca
             var orderRequest = orders.CreateAlpacaMultiLegOrder(_symbolMapper, _securityProvider);
             try
             {
-                ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
+                // SigmaRail: held orders that were never sent end Invalid
+                var sent = ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
                 {
                     var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
 
@@ -727,6 +740,10 @@ namespace QuantConnect.Brokerages.Alpaca
 
                     OnOrderEvents(orderEvents);
                 });
+                if (!sent)
+                {
+                    throw new InvalidOperationException($"{nameof(AlpacaBrokerage)}: the order stream did not come back; the order was not sent");
+                }
             }
             catch (Exception ex)
             {
@@ -747,7 +764,8 @@ namespace QuantConnect.Brokerages.Alpaca
         {
             try
             {
-                ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
+                // SigmaRail: held orders that were never sent end Invalid
+                var sent = ExecuteWhenReconnectedAndStreamLocked(nameof(PlaceOrder), () =>
                 {
                     var entry = contingentOrders.SingleOrDefault(order => order.GetContingencyLink(ContingencyRole.Parent) != null);
                     var exits = contingentOrders.Where(order => order.Id != entry?.Id).ToList();
@@ -798,6 +816,7 @@ namespace QuantConnect.Brokerages.Alpaca
 
                     // the advanced order overrides these values of its base order
                     orderRequest = orderRequest.WithLeanOrderSettings(baseLeanOrder);
+                    RememberClientOrderId(orderRequest.ClientOrderId, baseLeanOrder);
 
                     var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
                     if (response == null || response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
@@ -837,6 +856,10 @@ namespace QuantConnect.Brokerages.Alpaca
                         Status = Orders.OrderStatus.Submitted
                     }).ToList());
                 });
+                if (!sent)
+                {
+                    throw new InvalidOperationException($"{nameof(AlpacaBrokerage)}: the order stream did not come back; the order was not sent");
+                }
             }
             catch (Exception ex)
             {
@@ -1119,7 +1142,10 @@ namespace QuantConnect.Brokerages.Alpaca
             var isOrderUpdated = false;
             try
             {
-                ExecuteWhenReconnectedAndStreamLocked(nameof(UpdateOrder), () =>
+                // SigmaRail: the replace is known by its client_order_id, and read back if the stream drops while it is sent
+                var drops = OrderStreamDrops;
+                RememberClientOrderId(changeOrderRequest.ClientOrderId, order);
+                var sent = ExecuteWhenReconnectedAndStreamLocked(nameof(UpdateOrder), () =>
                 {
                     var response = _tradingClient.PatchOrderAsync(changeOrderRequest).SynchronouslyAwaitTaskResult();
                     if (response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
@@ -1139,7 +1165,12 @@ namespace QuantConnect.Brokerages.Alpaca
                     }
 
                     isOrderUpdated = true;
+                    ReconcileIfStreamDropped(drops, orders);
                 });
+                if (!sent)
+                {
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "UpdateOrderFailed", $"The order {order.Id} was not updated: the order stream did not come back"));
+                }
                 return isOrderUpdated;
             }
             catch (Exception ex)
@@ -1207,6 +1238,7 @@ namespace QuantConnect.Brokerages.Alpaca
         protected override CrossZeroOrderResponse PlaceCrossZeroOrder(CrossZeroFirstOrderRequest crossZeroOrderRequest, bool isPlaceOrderWithLeanEvent)
         {
             var orderRequest = crossZeroOrderRequest.LeanOrder.CreateAlpacaOrder(crossZeroOrderRequest.AbsoluteOrderQuantity, _symbolMapper, crossZeroOrderRequest.OrderType);
+            RememberClientOrderId(orderRequest.ClientOrderId, crossZeroOrderRequest.LeanOrder);
             var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
             if (response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
             {
@@ -1265,43 +1297,35 @@ namespace QuantConnect.Brokerages.Alpaca
         /// Prevents REST order placement from racing a dead stream and losing
         /// subsequent fill events (issue #58).
         /// </summary>
-        private void ExecuteWhenReconnectedAndStreamLocked(string methodName, Action action, bool afterReconcile = true)
+        /// <summary>
+        /// Runs the action under the stream lock once the order stream is up. SigmaRail: returns false when it did not run,
+        /// because the stream did not come back within <see cref="OrderStreamWaitTimeout"/> or, with no wait, is down.
+        /// </summary>
+        private bool ExecuteWhenReconnectedAndStreamLocked(string methodName, Action action, bool wait = true)
         {
             if (!_orderStreamReadyEvent.IsSet)
             {
+                if (!wait)
+                {
+                    return false;
+                }
                 Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: waiting for order stream reconnect...");
                 try
                 {
-                    if (!_orderStreamReadyEvent.Wait(TimeSpan.FromMinutes(10), _cancellationTokenSource.Token))
+                    if (!_orderStreamReadyEvent.Wait(OrderStreamWaitTimeout, _cancellationTokenSource.Token))
                     {
-                        Log.Error($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: order stream not ready after 10 minutes; skipping {methodName}.");
-                        return;
+                        Log.Error($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: order stream not ready after {OrderStreamWaitTimeout}; skipping {methodName}.");
+                        return false;
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    return;
+                    return false;
                 }
                 Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: order stream ready.");
             }
-            // SigmaRail: an order operation also waits for the reconcile after a reconnect (AlpacaBrokerage.Reconcile.cs)
-            if (afterReconcile && !_ordersReconciledEvent.IsSet)
-            {
-                Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: waiting for the open orders to be reconciled...");
-                try
-                {
-                    if (!_ordersReconciledEvent.Wait(TimeSpan.FromMinutes(10), _cancellationTokenSource.Token))
-                    {
-                        Log.Error($"{nameof(AlpacaBrokerage)}.{nameof(ExecuteWhenReconnectedAndStreamLocked)}.{methodName}: open orders not reconciled after 10 minutes; skipping {methodName}.");
-                        return;
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-            }
             _messageHandler.WithLockedStream(action);
+            return true;
         }
 
         private void ReconnectionLogic()
@@ -1327,6 +1351,8 @@ namespace QuantConnect.Brokerages.Alpaca
                     }
 
                     _reconnectionResetEvent.Reset();
+                    // SigmaRail: a drop from here on means this reconnect is not the one to report
+                    var drops = OrderStreamDrops;
 
                     try
                     {
@@ -1347,14 +1373,18 @@ namespace QuantConnect.Brokerages.Alpaca
                                 Subscribe(symbols);
                             }
                             // SigmaRail: the trade updates sent while the stream was down are lost, see AlpacaBrokerage.Reconcile.cs.
-                            // Unreconciled, the reconnect is not reported and order operations stay held: the loop tries again.
+                            // Unreconciled, or dropped again meanwhile, the reconnect is not reported: the loop tries again.
                             if (!ReconcileOrders())
                             {
                                 _reconnectionResetEvent.Set();
                                 continue;
                             }
+                            if (OrderStreamDrops != drops)
+                            {
+                                // dropped during the reconcile: the drop has asked for another reconnect
+                                continue;
+                            }
                             attempt = 0;
-                            _ordersReconciledEvent.Set();
                             // let consumers know we are reconnected, avoid lean killing us
                             OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Reconnect, "Reconnected", "Brokerage Reconnected"));
                         }
@@ -1386,7 +1416,6 @@ namespace QuantConnect.Brokerages.Alpaca
             _cancellationTokenSource?.Cancel();
             _cancellationTokenSource?.DisposeSafely();
             _orderStreamReadyEvent?.DisposeSafely();
-            _ordersReconciledEvent?.DisposeSafely();
 
             _tradingClient.DisposeSafely();
 

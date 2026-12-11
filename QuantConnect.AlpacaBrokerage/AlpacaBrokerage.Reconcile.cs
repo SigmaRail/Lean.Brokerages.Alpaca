@@ -38,17 +38,70 @@ namespace QuantConnect.Brokerages.Alpaca
         private readonly ConcurrentDictionary<Guid, bool> _reportedReplaces = new();
 
         /// <summary>
+        /// How long an order operation waits for the order stream to come back before it gives up
+        /// </summary>
+        internal TimeSpan OrderStreamWaitTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
+        /// <summary>
         /// How many times a reconcile is tried before the reconnect is given up and tried again by the reconnection loop
         /// </summary>
         private const int ReconcileAttempts = 3;
 
         /// <summary>
-        /// Holds order operations from the moment the order stream drops until Lean's open orders are brought up to date
-        /// with Alpaca. The stream's own ready event is set as soon as it authorizes, before the reconcile runs: an order
-        /// placed then could reach Alpaca before the reconcile lists the open orders, and be reported a second time as an
-        /// order placed outside Lean, since its brokerage id is added only once Alpaca answers.
+        /// The Lean order of each client_order_id the brokerage sent, recorded before the request goes out. Every order and
+        /// replace Lean sends carries one (<see cref="AlpacaClientOrderId"/>), so the reconcile knows Lean's own orders by
+        /// identity, whatever the timing: an order whose request is still in flight has no brokerage id yet, and would
+        /// otherwise be taken for an order placed outside Lean. Entries of closed Lean orders are dropped at each reconcile.
         /// </summary>
-        private readonly ManualResetEventSlim _ordersReconciledEvent = new(initialState: true);
+        private readonly ConcurrentDictionary<string, Order> _ownClientOrderIds = new();
+
+        /// <summary>
+        /// How many times the order stream has dropped. An order call compares it before and after: a drop in between may
+        /// have lost its order's trade updates. The reconnect is reported only if no drop came during its reconcile.
+        /// </summary>
+        private long _orderStreamDrops;
+
+        /// <summary>
+        /// One replay at a time, so the reconnect's reconcile and an order call reading its order back never book one update twice
+        /// </summary>
+        private readonly object _replayLock = new();
+
+        private long OrderStreamDrops => Interlocked.Read(ref _orderStreamDrops);
+
+        /// <summary>
+        /// Records the client_order_id of a request about to be sent for the Lean order
+        /// </summary>
+        private void RememberClientOrderId(string clientOrderId, Order leanOrder)
+        {
+            if (!string.IsNullOrEmpty(clientOrderId))
+            {
+                _ownClientOrderIds[clientOrderId] = leanOrder;
+            }
+        }
+
+        /// <summary>
+        /// Reads the orders back from Alpaca when the order stream dropped while their call was in flight: their trade
+        /// updates may be lost, and the reconnect's reconcile may have run before the call added their brokerage ids
+        /// </summary>
+        private void ReconcileIfStreamDropped(long dropsAtStart, IEnumerable<Order> leanOrders)
+        {
+            if (OrderStreamDrops == dropsAtStart)
+            {
+                return;
+            }
+            foreach (var leanOrder in leanOrders)
+            {
+                try
+                {
+                    ReconcileOrder(leanOrder);
+                }
+                catch (Exception ex)
+                {
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ReconcileFailed",
+                        $"The order stream dropped while the order {leanOrder.Id} was sent, and it could not be read back from Alpaca: {ex.Message}"));
+                }
+            }
+        }
 
         /// <summary>
         /// The trade updates Alpaca sent while the order stream was down are lost: Alpaca does not send them again. Lean calls
@@ -58,10 +111,14 @@ namespace QuantConnect.Brokerages.Alpaca
         /// Each order Lean holds as open is read back from Alpaca by its ids, and what changed is replayed through
         /// <see cref="HandleTradeUpdate"/> as the trade update Alpaca would have sent, so it is booked as a live update is:
         /// a replace Alpaca confirmed, the fills not yet booked, then a cancel, expiry or rejection. An open order at Alpaca
-        /// that Lean does not hold is reported as an order placed outside Lean, as the stream reports one.
-        /// Runs with the stream's updates and Lean's order operations held, after a reconnect and before the reconnect is
-        /// reported. A failed read is tried again, up to <see cref="ReconcileAttempts"/> times; a replay already made is not
-        /// made again. The legs of a combo share one Alpaca order and are left to the stream.
+        /// that Lean does not hold is reported as an order placed outside Lean, as the stream reports one, unless its
+        /// client_order_id is one Lean sent for an order still open: that order's call is in flight, and the call itself
+        /// reads its order back when it ends (<see cref="ReconcileIfStreamDropped"/>).
+        /// Runs after a reconnect and before the reconnect is reported, with the stream's updates held. Order calls go on
+        /// meanwhile: Lean's own orders are known by identity, not by timing. A failed pass is tried again, up to
+        /// <see cref="ReconcileAttempts"/> times; on the last, an order that can't be read is named in a warning and left
+        /// as it is, so one order can't hold the reconnect. A replay already made is not made again. The legs of a combo
+        /// share one Alpaca order and are left to the stream.
         /// </summary>
         /// <returns>True when Lean's open orders are up to date with Alpaca; false when Alpaca could not be read.</returns>
         internal bool ReconcileOrders()
@@ -76,13 +133,9 @@ namespace QuantConnect.Brokerages.Alpaca
             {
                 try
                 {
-                    var done = false;
-                    ExecuteWhenReconnectedAndStreamLocked(nameof(ReconcileOrders), () =>
-                    {
-                        ReconcileOpenOrders();
-                        done = true;
-                    }, afterReconcile: false);
-                    return done;
+                    var lastAttempt = attempt == ReconcileAttempts;
+                    // no wait: a stream down again is the reconnection loop's to handle
+                    return ExecuteWhenReconnectedAndStreamLocked(nameof(ReconcileOrders), () => ReconcileOpenOrders(lastAttempt), wait: false);
                 }
                 catch (Exception ex)
                 {
@@ -97,15 +150,28 @@ namespace QuantConnect.Brokerages.Alpaca
             }
         }
 
-        private void ReconcileOpenOrders()
+        private void ReconcileOpenOrders(bool lastAttempt)
         {
+            foreach (var entry in _ownClientOrderIds.Where(entry => entry.Value.Status.IsClosed()).ToList())
+            {
+                _ownClientOrderIds.TryRemove(entry.Key, out _);
+            }
+
             foreach (var leanOrder in _orderProvider.GetOpenOrders())
             {
                 if (leanOrder.GroupOrderManager != null || leanOrder.BrokerId.Count == 0)
                 {
                     continue;
                 }
-                ReconcileOrder(leanOrder);
+                try
+                {
+                    ReconcileOrder(leanOrder);
+                }
+                catch (Exception ex) when (lastAttempt)
+                {
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "ReconcileFailed",
+                        $"Could not read the order {leanOrder.Id} back from Alpaca after the reconnect; it is left as Lean has it: {ex.Message}"));
+                }
             }
 
             var openAtAlpaca = _tradingClient.ListOrdersAsync(new ListOrdersRequest
@@ -116,7 +182,18 @@ namespace QuantConnect.Brokerages.Alpaca
             foreach (var brokerageOrder in openAtAlpaca)
             {
                 var known = _orderProvider.GetOrdersByBrokerageId(brokerageOrder.OrderId.ToString());
-                if (known == null || known.Count == 0)
+                if (known != null && known.Count != 0)
+                {
+                    continue;
+                }
+                if (brokerageOrder.ClientOrderId != null && _ownClientOrderIds.TryGetValue(brokerageOrder.ClientOrderId, out var own)
+                    && !own.Status.IsClosed())
+                {
+                    // Lean's own order, its call still in flight: the call adds the brokerage id and reads it back
+                    Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(ReconcileOrders)}: {brokerageOrder.OrderId} is the order {own.Id} in flight");
+                    continue;
+                }
+                lock (_replayLock)
                 {
                     HandleTradeUpdate(new ReconciledTradeUpdate(TradeEvent.New, brokerageOrder));
                 }
@@ -124,6 +201,14 @@ namespace QuantConnect.Brokerages.Alpaca
         }
 
         private void ReconcileOrder(Order leanOrder)
+        {
+            lock (_replayLock)
+            {
+                ReconcileOrderLocked(leanOrder);
+            }
+        }
+
+        private void ReconcileOrderLocked(Order leanOrder)
         {
             var brokerageOrderIds = leanOrder.BrokerId.ToList();
             for (var i = 0; i < brokerageOrderIds.Count; i++)

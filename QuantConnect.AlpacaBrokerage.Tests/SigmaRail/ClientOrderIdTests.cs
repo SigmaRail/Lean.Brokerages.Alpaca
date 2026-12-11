@@ -110,11 +110,14 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         }
 
         [Test]
-        public void AnUntaggedOrderLeavesTheClientOrderIdToAlpaca()
+        public void AnUntaggedOrderGetsAClientOrderIdWithAnEmptyTag()
         {
+            // every order Lean sends is known by its client_order_id, so the reconnect's reconcile recognises it
             PlaceStop("");
 
-            Assert.IsNull(Posted("POST").Single()["client_order_id"]);
+            var clientOrderId = (string)Posted("POST").Single()["client_order_id"];
+            StringAssert.IsMatch(@"^\|[0-9a-f]{12}$", clientOrderId);
+            Assert.AreEqual(string.Empty, AlpacaClientOrderId.TagOf(clientOrderId));
         }
 
         [Test]

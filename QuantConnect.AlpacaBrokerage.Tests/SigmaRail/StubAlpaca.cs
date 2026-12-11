@@ -67,6 +67,11 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         /// </summary>
         public Func<StubRequest, bool> Fail { get; set; } = _ => false;
 
+        /// <summary>
+        /// Whether the trade update stream refuses to authorize, as with a lasting outage
+        /// </summary>
+        public bool RefuseStream { get; set; }
+
         public StubAlpaca()
         {
             OpenOrders = () => Orders.Values.Where(order => (string)order["status"] is "new" or "accepted" or "partially_filled");
@@ -127,11 +132,12 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             return (404, "{\"code\":40410000,\"message\":\"not found\"}");
         }
 
-        private static string AnswerSocket(string message)
+        private string AnswerSocket(string message)
         {
             var action = (string)JObject.Parse(message)["action"];
             return action switch
             {
+                "auth" or "authenticate" when RefuseStream => "{\"stream\":\"authorization\",\"data\":{\"action\":\"authenticate\",\"status\":\"unauthorized\"}}",
                 "auth" or "authenticate" => "{\"stream\":\"authorization\",\"data\":{\"action\":\"authenticate\",\"status\":\"authorized\"}}",
                 "listen" => "{\"stream\":\"listening\",\"data\":{\"streams\":[\"trade_updates\"]}}",
                 _ => null
