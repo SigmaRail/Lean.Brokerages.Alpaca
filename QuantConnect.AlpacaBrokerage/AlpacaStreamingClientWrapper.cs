@@ -11,6 +11,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
 */
 
 using System;
@@ -28,7 +30,8 @@ namespace QuantConnect.Brokerages.Alpaca
     {
         private readonly SecurityKey _securityKey;
         private readonly SecurityType _securityType;
-        private IEnvironment[] _environments = new[] { Environments.Live, Environments.Paper };
+        private readonly IEnvironment _live = AlpacaApiAddress.Live;
+        private IEnvironment[] _environments;
 
         public IStreamingDataClient StreamingClient { get; set; }
 
@@ -48,6 +51,7 @@ namespace QuantConnect.Brokerages.Alpaca
         {
             _securityKey = securityKey;
             _securityType = securityType;
+            _environments = new[] { _live, AlpacaApiAddress.Paper };
         }
 
         public async Task<AuthStatus> ConnectAndAuthenticateAsync(CancellationToken cancellationToken = default)
@@ -68,7 +72,7 @@ namespace QuantConnect.Brokerages.Alpaca
                     StreamingClient.DisposeSafely();
                 }
 
-                var feedType = environment == Environments.Live ? "paid" : "free";
+                var feedType = ReferenceEquals(environment, _live) ? "paid" : "free";
                 Logging.Log.Trace($"AlpacaStreamingClientWrapper.ConnectAndAuthenticateAsync({_securityType}): try connecting {feedType} feed");
                 if (_securityType == SecurityType.Crypto)
                 {
@@ -77,7 +81,7 @@ namespace QuantConnect.Brokerages.Alpaca
                 else if (_securityType == SecurityType.Equity)
                 {
                     var feed = $"'{MarketDataFeed.Iex}'";
-                    if (environment == Environments.Live)
+                    if (ReferenceEquals(environment, _live))
                     {
                         feed = $"'{MarketDataFeed.Sip}', will retry with free feed";
                     }
@@ -87,7 +91,7 @@ namespace QuantConnect.Brokerages.Alpaca
                 else if (_securityType.IsOption())
                 {
                     var feed = $"'{OptionsFeed.Indicative}'";
-                    if (environment == Environments.Live)
+                    if (ReferenceEquals(environment, _live))
                     {
                         feed = $"'{OptionsFeed.Opra}', will retry with free feed";
                     }

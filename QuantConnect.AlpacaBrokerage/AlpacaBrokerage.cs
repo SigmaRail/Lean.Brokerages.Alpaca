@@ -13,6 +13,7 @@
  * limitations under the License.
  *
  * Modified by SigmaRail: subscription check removed.
+ * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
 */
 
 using System;
@@ -194,7 +195,7 @@ namespace QuantConnect.Brokerages.Alpaca
             _orderProvider = orderProvider;
             _securityProvider = securityProvider;
 
-            var environment = isPaperTrading ? Environments.Paper : Environments.Live;
+            var environment = isPaperTrading ? AlpacaApiAddress.Paper : AlpacaApiAddress.Live;
             // trading api client
             _tradingClient = EnvironmentExtensions.GetAlpacaTradingClient(environment, tradingSecretKey ?? secretKey);
             // order updates

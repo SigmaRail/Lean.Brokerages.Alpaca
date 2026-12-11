@@ -1,0 +1,104 @@
+/*
+ * SigmaRail addition to QuantConnect's Lean.Brokerages.Alpaca.
+ * Copyright 2026 SigmaRail.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+*/
+
+using System.Linq;
+using NUnit.Framework;
+using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
+using QuantConnect.Orders;
+using QuantConnect.Configuration;
+using QuantConnect.Tests.Brokerages;
+
+namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
+{
+    /// <summary>
+    /// The brokerage starts with no QuantConnect account, token or call: against a stub of Alpaca, with
+    /// QuantConnect's API address pointed at a second stub that must receive nothing.
+    /// </summary>
+    [TestFixture, Category("SigmaRailOffline")]
+    public class NoQuantConnectCallTests
+    {
+        private StubAlpaca _alpaca;
+        private StubServer _quantConnect;
+        private AlpacaBrokerage _brokerage;
+
+        [SetUp]
+        public void SetUp()
+        {
+            _alpaca = new StubAlpaca();
+            _quantConnect = new StubServer();
+            Config.Reset();
+            Config.Set(AlpacaApiAddress.ConfigKey, _alpaca.Address);
+            Config.Set("api-url", _quantConnect.Address);
+            Config.Set("job-user-id", "0");
+            Config.Set("api-access-token", "");
+            Config.Set("job-organization-id", "");
+            Globals.Reset();
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            _brokerage?.Disconnect();
+            _brokerage?.Dispose();
+            _alpaca.Dispose();
+            _quantConnect.Dispose();
+            Config.Reset();
+            Globals.Reset();
+        }
+
+        [Test]
+        public void StartsAgainstAlpacaWithNoQuantConnectCall()
+        {
+            _brokerage = new AlpacaBrokerage("PKSTUBKEY", "stub-secret", null, true, new OrderProvider(), new SecurityProvider());
+            _brokerage.Connect();
+
+            Assert.IsTrue(_brokerage.IsConnected);
+            var cash = _brokerage.GetCashBalance();
+            Assert.AreEqual(100000m, cash.Single(amount => amount.Currency == "USD").Amount);
+            CollectionAssert.IsEmpty(_brokerage.GetAccountHoldings());
+            CollectionAssert.IsEmpty(_brokerage.GetOpenOrders());
+
+            var paths = _alpaca.Requests.Select(request => request.Path).ToList();
+            CollectionAssert.Contains(paths, "/v2/account");
+            CollectionAssert.Contains(paths, "/v2/orders");
+            Assert.IsTrue(_alpaca.Requests.Any(request => request.IsWebSocket && request.Path == "/stream"), "the trade update stream connects to the stub");
+            CollectionAssert.IsEmpty(_quantConnect.Requests, "no request reaches QuantConnect's API");
+        }
+
+        [Test]
+        public void AddressKeyMovesEveryAlpacaAddressToTheStub()
+        {
+            var paper = AlpacaApiAddress.Paper;
+            var stub = new System.Uri(_alpaca.Address);
+            foreach (var address in new[] { paper.AlpacaTradingApi, paper.AlpacaDataApi, paper.AlpacaStreamingApi, paper.AlpacaDataStreamingApi,
+                paper.AlpacaCryptoStreamingApi, paper.AlpacaNewsStreamingApi, paper.AlpacaOptionsStreamingApi })
+            {
+                Assert.AreEqual(stub.Host, address.Host);
+                Assert.AreEqual(stub.Port, address.Port);
+            }
+            Assert.AreEqual("ws", paper.AlpacaStreamingApi.Scheme);
+            Assert.AreEqual("/stream", paper.AlpacaStreamingApi.AbsolutePath);
+            Assert.AreEqual("/v2/iex", paper.AlpacaDataStreamingApi.AbsolutePath);
+        }
+
+        [Test]
+        public void NoAddressKeyKeepsAlpacasOwnAddresses()
+        {
+            Config.Set(AlpacaApiAddress.ConfigKey, "");
+            Assert.AreSame(global::Alpaca.Markets.Environments.Paper, AlpacaApiAddress.Paper);
+            Assert.AreSame(global::Alpaca.Markets.Environments.Live, AlpacaApiAddress.Live);
+        }
+    }
+}
