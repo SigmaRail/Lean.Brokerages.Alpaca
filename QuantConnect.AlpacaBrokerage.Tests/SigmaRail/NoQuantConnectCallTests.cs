@@ -113,8 +113,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         [TestCase("http://127.0.0.1:5123")]
         [TestCase("http://localhost:5123")]
         [TestCase("http://[::1]:5123")]
-        [TestCase("http://sigmarail-test-alpaca-probe-42-stub:18761")]
-        public void TheAddressKeyTakesAHostOnThisMachineOrAContainerBesideIt(string address)
+        public void TheAddressKeyTakesAHostOnThisMachine(string address)
         {
             Assert.AreEqual(new System.Uri(address).Host, AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address).AlpacaTradingApi.Host);
         }
@@ -122,10 +121,54 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         [TestCase("https://paper-api.alpaca.example.com")]
         [TestCase("http://10.0.0.5:5123")]
         [TestCase("http://203.0.113.7")]
+        // #916: a name with no dot can be completed by a DNS search domain and resolve off the machine
+        [TestCase("http://sigmarail-test-alpaca-probe-42-stub:18761")]
+        [TestCase("http://alpaca:18761")]
         public void TheAddressKeyRefusesAHostOffThisMachine(string address)
         {
             var refusal = Assert.Throws<System.ArgumentException>(() => AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address));
             StringAssert.Contains(AlpacaApiAddress.ConfigKey, refusal.Message);
+        }
+
+        [TestCase("http://172.18.0.2:18761")]
+        [TestCase("http://172.18.255.7")]
+        [TestCase("http://[fd00:0:0:12::5]:18761")]
+        public void TheAddressKeyTakesAnAddressOnADockerNetworkTheEngineIsOn(string address)
+        {
+            // #916: the probe's stand-in is a container on the engine's own Docker network, named by its IP address
+            WithEngineNetworks(() =>
+                Assert.AreEqual(new System.Uri(address).Host, AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address).AlpacaTradingApi.Host));
+        }
+
+        [TestCase("http://172.19.0.2:18761")]
+        [TestCase("http://10.0.0.5:5123")]
+        [TestCase("http://[fd00:0:0:13::5]:18761")]
+        [TestCase("http://sigmarail-test-alpaca-probe-42-stub:18761")]
+        public void TheAddressKeyRefusesAnAddressOnNoNetworkTheEngineIsOn(string address)
+        {
+            WithEngineNetworks(() =>
+            {
+                var refusal = Assert.Throws<System.ArgumentException>(() => AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address));
+                StringAssert.Contains(AlpacaApiAddress.ConfigKey, refusal.Message);
+            });
+        }
+
+        private static void WithEngineNetworks(System.Action test)
+        {
+            var networks = AlpacaApiAddress.EngineNetworks;
+            AlpacaApiAddress.EngineNetworks = () => new[]
+            {
+                (System.Net.IPAddress.Parse("172.18.0.3"), 16),
+                (System.Net.IPAddress.Parse("fd00:0:0:12::3"), 64),
+            };
+            try
+            {
+                test();
+            }
+            finally
+            {
+                AlpacaApiAddress.EngineNetworks = networks;
+            }
         }
 
         [Test]

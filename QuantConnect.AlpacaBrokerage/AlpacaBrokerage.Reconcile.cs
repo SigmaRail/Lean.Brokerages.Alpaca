@@ -94,7 +94,9 @@ namespace QuantConnect.Brokerages.Alpaca
         /// <summary>
         /// Sends a new order. When the request fails, Alpaca may still have taken it: the answer can be lost on the way back,
         /// or the client's retry refused as a repeated client_order_id. So the order is looked up by its client_order_id,
-        /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand.
+        /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand. A refusal
+        /// (<see cref="IsRefusal"/>) is looked up too, since it may be of the client's resend of a request Alpaca took, but
+        /// one not-found answer stands, with no wait for a slow request under the stream lock (#916).
         /// </summary>
         private IOrder PostOrderOrFindIt(OrderBase orderRequest)
         {
@@ -104,7 +106,7 @@ namespace QuantConnect.Brokerages.Alpaca
             }
             catch (Exception ex) when (!string.IsNullOrEmpty(orderRequest.ClientOrderId))
             {
-                var sent = FindByClientOrderId(orderRequest.ClientOrderId, ex);
+                var sent = FindByClientOrderId(orderRequest.ClientOrderId, ex, refused: IsRefusal(ex));
                 if (sent == null)
                 {
                     throw;
@@ -112,6 +114,18 @@ namespace QuantConnect.Brokerages.Alpaca
                 Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(PostOrderOrFindIt)}: the request for {orderRequest.ClientOrderId} failed ({ex.Message}), but Alpaca holds it as {sent.OrderId}");
                 return sent;
             }
+        }
+
+        /// <summary>
+        /// Whether a failed order request is Alpaca refusing it: a 4xx answer (a 422 or 403, say), but not a 408 (the request
+        /// timed out) or a 429 (too many requests, which the client resends). A refusal doesn't prove Alpaca hasn't the order:
+        /// the client resends a request whose answer it lost after a timed-out socket or a 503, and Alpaca refuses the resend
+        /// as a repeated client_order_id although it took the first. Its words for that aren't relied on.
+        /// </summary>
+        internal static bool IsRefusal(Exception requestError)
+        {
+            return requestError is RestClientErrorException refusal
+                && (int?)refusal.HttpStatusCode is >= 400 and < 500 and not 408 and not 429;
         }
 
         /// <summary>
@@ -125,8 +139,10 @@ namespace QuantConnect.Brokerages.Alpaca
         /// order's state is unknown: as ADR 0012 does for unknown state, the algorithm is stopped (an Error message, which
         /// LEAN's DefaultBrokerageMessageHandler turns into a runtime error) and <see cref="OrderStateUnknownException"/> is
         /// thrown. The order doesn't end Invalid, and its client_order_id is kept, so it is never taken for an outside order.
+        /// After a <paramref name="refused"/> request one not-found answer stands, with no wait (#916); if Alpaca can't be
+        /// asked, nothing is known, since the refusal may be of the client's resend of a request Alpaca took, so it halts too.
         /// </summary>
-        private IOrder FindByClientOrderId(string clientOrderId, Exception requestError)
+        private IOrder FindByClientOrderId(string clientOrderId, Exception requestError, bool refused)
         {
             var notFound = 0;
             for (var attempt = 1; ; attempt++)
@@ -137,7 +153,7 @@ namespace QuantConnect.Brokerages.Alpaca
                 }
                 catch (RestClientErrorException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
                 {
-                    if (++notFound == 2)
+                    if (refused || ++notFound == 2)
                     {
                         return null;
                     }

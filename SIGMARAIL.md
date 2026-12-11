@@ -20,7 +20,10 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    QuantConnect's `modules/license/read` and stopped the engine without a QuantConnect subscription.
    The brokerage now needs no QuantConnect account, token or network call.
 3. The `alpaca-api-url` config key moves every Alpaca address to one host, for tests against a stub of Alpaca.
-   It takes only a host on this machine or a container beside it. Empty, the brokerage uses Alpaca's own addresses.
+   It takes only a host on this machine (a loopback address or `localhost`) or, when the engine runs in a container,
+   the IP address of a container on a Docker network the engine is on. It refuses any other host, host names
+   included, since a DNS search domain can complete a name with no dot to a host off the machine. Empty, the
+   brokerage uses Alpaca's own addresses.
 4. Each order and replace sends `client_order_id = {Lean tag}|{12-hex nonce}` (`AlpacaClientOrderId`), the tag
    empty for an untagged order. A tag over 115 characters fails the order or the replace; nothing is sent.
 5. Open orders read from Alpaca get back the tag their `client_order_id` carries.
@@ -34,6 +37,9 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    `client_order_id`: if Alpaca holds it, it is Submitted under Alpaca's id; it ends Invalid only if Alpaca answers
    not-found twice, 2 s apart. If Alpaca can't be asked (three failed lookups), the order's state is unknown: the
    brokerage sends an Error message (`OrderStateUnknown`), which stops the algorithm, and leaves the order as it is.
+   A refusal, a 4xx answer such as 422 or 403 (not a 408 or 429), is looked up too, since it may be of the client's
+   resend of a request Alpaca took, but one not-found answer stands, with no wait. If Alpaca can't be asked, the
+   algorithm stops, as after a lost answer.
 8. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
    false (an update or a cancel).
 

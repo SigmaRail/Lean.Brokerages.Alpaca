@@ -68,6 +68,11 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         public Func<StubRequest, bool> Fail { get; set; } = _ => false;
 
         /// <summary>
+        /// A refusal to answer a request with instead of answering it, its status and Alpaca's error body; by default none
+        /// </summary>
+        public Func<StubRequest, (int Status, string Body)?> Refuse { get; set; } = _ => null;
+
+        /// <summary>
         /// Called with each REST request before it is answered
         /// </summary>
         public Action<StubRequest> Before { get; set; } = _ => { };
@@ -96,6 +101,10 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             if (Fail(request))
             {
                 return (500, "{\"code\":50010000,\"message\":\"stub failure\"}");
+            }
+            if (Refuse(request) is { } refusal)
+            {
+                return refusal;
             }
             var answer = Route(request);
             Thread.Sleep(DelayAfter(request));
