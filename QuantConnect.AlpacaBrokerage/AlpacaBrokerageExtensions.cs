@@ -11,6 +11,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified by SigmaRail: orders and replaces carry the Lean tag in their client_order_id (AlpacaClientOrderId).
 */
 
 using System;
@@ -64,9 +66,12 @@ public static class AlpacaBrokerageExtensions
     /// <returns>The Alpaca order request</returns>
     public static AlpacaMarket.OrderBase WithLeanOrderSettings(this AlpacaMarket.OrderBase orderRequest, Order order)
     {
-        return orderRequest
+        orderRequest = orderRequest
             .WithDuration(order.TimeInForce.ConvertLeanTimeInForceToBrokerage(order.Type))
             .WithExtendedHours((order.Properties as AlpacaOrderProperties)?.OutsideRegularTradingHours ?? false);
+        // SigmaRail: the tag goes to Alpaca in the client_order_id, see AlpacaClientOrderId
+        var clientOrderId = AlpacaClientOrderId.For(order.Tag);
+        return clientOrderId == null ? orderRequest : orderRequest.WithClientOrderId(clientOrderId);
     }
 
     /// <summary>
@@ -129,7 +134,9 @@ public static class AlpacaBrokerageExtensions
         var alpacaQuantity = order is ComboOrder ? order.GroupOrderManager.AbsoluteQuantity : Math.Abs(quantity);
         var changeOrderRequest = new AlpacaMarket.ChangeOrderRequest(new Guid(brokerageOrderId))
         {
-            Quantity = Convert.ToInt64(alpacaQuantity)
+            Quantity = Convert.ToInt64(alpacaQuantity),
+            // SigmaRail: the replacing order carries the tag under a new client_order_id, see AlpacaClientOrderId
+            ClientOrderId = AlpacaClientOrderId.For(order.Tag)
         };
         switch (order)
         {
