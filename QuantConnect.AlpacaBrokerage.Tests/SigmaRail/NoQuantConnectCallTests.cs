@@ -16,6 +16,7 @@
 using System.Linq;
 using NUnit.Framework;
 using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
+using QuantConnect.Util;
 using QuantConnect.Orders;
 using QuantConnect.Configuration;
 using QuantConnect.Tests.Brokerages;
@@ -24,13 +25,15 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 {
     /// <summary>
     /// The brokerage starts with no QuantConnect account, token or call: against a stub of Alpaca, with
-    /// QuantConnect's API address pointed at a second stub that must receive nothing.
+    /// QuantConnect's API address pointed at a second stub that must receive nothing, and every host off this
+    /// machine, QuantConnect's included, made unreachable by a trap proxy that must see no request (ADR 0100).
     /// </summary>
     [TestFixture, Category("SigmaRailOffline")]
     public class NoQuantConnectCallTests
     {
         private StubAlpaca _alpaca;
         private StubServer _quantConnect;
+        private TrapProxy _offMachine;
         private AlpacaBrokerage _brokerage;
 
         [SetUp]
@@ -38,6 +41,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         {
             _alpaca = new StubAlpaca();
             _quantConnect = new StubServer();
+            _offMachine = new TrapProxy();
             Config.Reset();
             Config.Set(AlpacaApiAddress.ConfigKey, _alpaca.Address);
             Config.Set("api-url", _quantConnect.Address);
@@ -52,8 +56,10 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         {
             _brokerage?.Disconnect();
             _brokerage?.Dispose();
+            _brokerage = null;
             _alpaca.Dispose();
             _quantConnect.Dispose();
+            _offMachine.Dispose();
             Config.Reset();
             Globals.Reset();
         }
@@ -75,6 +81,16 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             CollectionAssert.Contains(paths, "/v2/orders");
             Assert.IsTrue(_alpaca.Requests.Any(request => request.IsWebSocket && request.Path == "/stream"), "the trade update stream connects to the stub");
             CollectionAssert.IsEmpty(_quantConnect.Requests, "no request reaches QuantConnect's API");
+            CollectionAssert.IsEmpty(_offMachine.Hosts, "no request leaves the machine, to QuantConnect or anywhere else");
+        }
+
+        [TestCase("https://www.quantconnect.com/api/v2/authenticate")]
+        [TestCase("http://api.quantconnect.com/")]
+        public void TheTrapHoldsQuantConnectsHostsUnreachable(string address)
+        {
+            using var client = new System.Net.Http.HttpClient();
+            Assert.That(() => client.GetAsync(address).SynchronouslyAwaitTaskResult().EnsureSuccessStatusCode(), Throws.Exception);
+            CollectionAssert.Contains(_offMachine.Hosts, new System.Uri(address).Host);
         }
 
         [Test]
