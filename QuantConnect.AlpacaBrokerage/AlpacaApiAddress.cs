@@ -23,7 +23,9 @@ namespace QuantConnect.Brokerages.Alpaca
     /// The Alpaca addresses the brokerage uses. With the <see cref="ConfigKey"/> config value unset or empty they are
     /// Alpaca's own paper and live addresses, unchanged. When it is set, every address keeps its path but goes to that
     /// host and port instead: the REST APIs with its scheme, the streams with the matching web socket scheme.
-    /// Tests point it at a local stub of Alpaca.
+    /// Tests point it at a stand-in for Alpaca, so it takes only a host on this machine (a loopback address or localhost)
+    /// or a container beside it (a name with no dot, as on a Docker network); any other host is refused, so the
+    /// keys can't be sent off the machine to something that isn't Alpaca.
     /// </summary>
     public static class AlpacaApiAddress
     {
@@ -57,6 +59,10 @@ namespace QuantConnect.Brokerages.Alpaca
             {
                 throw new ArgumentException($"{ConfigKey} must be an http or https address, got '{address}'");
             }
+            if (!IsLocal(root))
+            {
+                throw new ArgumentException($"{ConfigKey} takes only a host on this machine or a container beside it, got '{address}'");
+            }
             var socketScheme = root.Scheme == Uri.UriSchemeHttps ? "wss" : "ws";
 
             Uri Move(Uri uri, string scheme) => new UriBuilder(uri) { Scheme = scheme, Host = root.Host, Port = root.Port }.Uri;
@@ -69,6 +75,15 @@ namespace QuantConnect.Brokerages.Alpaca
                 Move(environment.AlpacaCryptoStreamingApi, socketScheme),
                 Move(environment.AlpacaNewsStreamingApi, socketScheme),
                 Move(environment.AlpacaOptionsStreamingApi, socketScheme));
+        }
+
+        private static bool IsLocal(Uri root)
+        {
+            if (root.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            {
+                return System.Net.IPAddress.IsLoopback(System.Net.IPAddress.Parse(root.DnsSafeHost));
+            }
+            return root.IsLoopback || !root.Host.Contains('.');
         }
 
         private sealed record Address(

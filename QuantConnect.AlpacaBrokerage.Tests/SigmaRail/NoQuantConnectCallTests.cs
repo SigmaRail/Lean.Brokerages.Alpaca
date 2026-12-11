@@ -16,6 +16,7 @@
 using System.Linq;
 using NUnit.Framework;
 using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
+using StringAssert = NUnit.Framework.Legacy.StringAssert;
 using QuantConnect.Util;
 using QuantConnect.Orders;
 using QuantConnect.Configuration;
@@ -107,6 +108,24 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             Assert.AreEqual("ws", paper.AlpacaStreamingApi.Scheme);
             Assert.AreEqual("/stream", paper.AlpacaStreamingApi.AbsolutePath);
             Assert.AreEqual("/v2/iex", paper.AlpacaDataStreamingApi.AbsolutePath);
+        }
+
+        [TestCase("http://127.0.0.1:5123")]
+        [TestCase("http://localhost:5123")]
+        [TestCase("http://[::1]:5123")]
+        [TestCase("http://sigmarail-test-alpaca-probe-42-stub:18761")]
+        public void TheAddressKeyTakesAHostOnThisMachineOrAContainerBesideIt(string address)
+        {
+            Assert.AreEqual(new System.Uri(address).Host, AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address).AlpacaTradingApi.Host);
+        }
+
+        [TestCase("https://paper-api.alpaca.example.com")]
+        [TestCase("http://10.0.0.5:5123")]
+        [TestCase("http://203.0.113.7")]
+        public void TheAddressKeyRefusesAHostOffThisMachine(string address)
+        {
+            var refusal = Assert.Throws<System.ArgumentException>(() => AlpacaApiAddress.Apply(global::Alpaca.Markets.Environments.Paper, address));
+            StringAssert.Contains(AlpacaApiAddress.ConfigKey, refusal.Message);
         }
 
         [Test]
