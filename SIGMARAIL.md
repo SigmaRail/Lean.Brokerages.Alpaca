@@ -31,7 +31,9 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    meanwhile. A failed read is tried again. The reconnect is reported only once the open orders could be listed and
    the stream stayed up through the reconcile.
 7. A new order whose request fails, its answer lost on the way back for example, is looked up by its
-   `client_order_id`: if Alpaca holds it, it is Submitted under Alpaca's id; it ends Invalid only if Alpaca has none.
+   `client_order_id`: if Alpaca holds it, it is Submitted under Alpaca's id; it ends Invalid only if Alpaca answers
+   not-found twice, 2 s apart. If Alpaca can't be asked (three failed lookups), the order's state is unknown: the
+   brokerage sends an Error message (`OrderStateUnknown`), which stops the algorithm, and leaves the order as it is.
 8. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
    false (an update or a cancel).
 
