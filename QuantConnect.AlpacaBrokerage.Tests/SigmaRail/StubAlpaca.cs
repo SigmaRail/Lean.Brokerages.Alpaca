@@ -68,6 +68,11 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         public Func<StubRequest, bool> Fail { get; set; } = _ => false;
 
         /// <summary>
+        /// Whether a request takes effect and then loses its answer, as when the connection drops on the way back
+        /// </summary>
+        public Func<StubRequest, bool> LoseAnswer { get; set; } = _ => false;
+
+        /// <summary>
         /// Whether the trade update stream refuses to authorize, as with a lasting outage
         /// </summary>
         public bool RefuseStream { get; set; }
@@ -88,7 +93,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             }
             var answer = Route(request);
             Thread.Sleep(DelayAfter(request));
-            return answer;
+            return LoseAnswer(request) ? (0, null) : answer;
         }
 
         private (int, string) Route(StubRequest request)
@@ -104,6 +109,14 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                     return (200, new JArray(OpenOrders()).ToString(Formatting.None));
                 case ("POST", "/v2/orders"):
                     return (200, Accept(JObject.Parse(request.Body), replaces: null).ToString(Formatting.None));
+            }
+            if (request is { Method: "GET", Path: "/v2/orders:by_client_order_id" })
+            {
+                var clientOrderId = System.Web.HttpUtility.ParseQueryString(request.Query)["client_order_id"];
+                var byClientOrderId = Orders.Values.FirstOrDefault(order => (string)order["client_order_id"] == clientOrderId);
+                return byClientOrderId != null
+                    ? (200, byClientOrderId.ToString(Formatting.None))
+                    : (404, "{\"code\":40410000,\"message\":\"order not found\"}");
             }
             if (request.Method == "GET" && request.Path.StartsWith("/v2/orders/"))
             {

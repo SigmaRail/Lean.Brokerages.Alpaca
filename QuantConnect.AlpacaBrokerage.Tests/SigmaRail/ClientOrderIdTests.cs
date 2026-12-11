@@ -18,6 +18,9 @@ using System.Linq;
 using NUnit.Framework;
 using QuantConnect.Orders;
 using Newtonsoft.Json.Linq;
+using OrderStatus = QuantConnect.Orders.OrderStatus;
+using QuantConnect.Brokerages.Alpaca.Tests.Models;
+using Alpaca.Markets;
 using QuantConnect.Configuration;
 using QuantConnect.Tests.Brokerages;
 using System.Collections.Generic;
@@ -37,6 +40,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         private StubAlpaca _alpaca;
         private AlpacaBrokerage _brokerage;
         private List<OrderEvent> _events;
+        private SecurityProvider _securities;
 
         [SetUp]
         public void SetUp()
@@ -45,7 +49,8 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             Config.Reset();
             Config.Set(AlpacaApiAddress.ConfigKey, _alpaca.Address);
             Globals.Reset();
-            _brokerage = new AlpacaBrokerage("PKSTUBKEY", "stub-secret", null, true, new OrderProvider(), new SecurityProvider());
+            _securities = new SecurityProvider();
+            _brokerage = new AlpacaBrokerage("PKSTUBKEY", "stub-secret", null, true, new OrderProvider(), _securities);
             _events = new List<OrderEvent>();
             _brokerage.OrdersStatusChanged += (_, events) => _events.AddRange(events);
             _brokerage.Connect();
@@ -118,6 +123,51 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             var clientOrderId = (string)Posted("POST").Single()["client_order_id"];
             StringAssert.IsMatch(@"^\|[0-9a-f]{12}$", clientOrderId);
             Assert.AreEqual(string.Empty, AlpacaClientOrderId.TagOf(clientOrderId));
+        }
+
+        [Test]
+        public void AnOrderWhoseAnswerIsLostIsSubmittedWhenAlpacaHasIt()
+        {
+            _alpaca.LoseAnswer = request => request is { Method: "POST", Path: "/v2/orders" };
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-7");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            var id = _alpaca.Orders.Keys.Single().ToString();
+            Assert.AreEqual(OrderStatus.Submitted, _events.Last().Status, $"Alpaca holds the order; Lean says {_events.Last().Message}");
+            Assert.AreEqual(id, order.BrokerId.Single());
+            Assert.IsTrue(_alpaca.Requests.Any(request => request.Path == "/v2/orders:by_client_order_id"), "the order was looked up by its client_order_id");
+        }
+
+        [Test]
+        public void ACrossZeroOrderWhoseAnswerIsLostIsSubmittedWhenAlpacaHasIt()
+        {
+            var security = TestsHelpers.GetSecurity(200m, SecurityType.Equity, symbol: "AAPL", market: Market.USA);
+            security.Holdings.SetHoldings(200m, 10);
+            _securities[Aapl] = security;
+            _alpaca.LoseAnswer = request => request is { Method: "POST", Path: "/v2/orders" };
+            // a sale of 15 from a holding of 10: the first part closes the 10
+            var order = new QuantConnect.Orders.MarketOrder(Aapl, -15, DateTime.UtcNow, "v3:exit|0000000000c1");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            var posted = _alpaca.Orders.Values.Single();
+            Assert.AreEqual("10", (string)posted["qty"]);
+            Assert.AreEqual(OrderStatus.Submitted, _events.Last().Status, $"Alpaca holds the order; Lean says {_events.Last().Message}");
+            Assert.AreEqual((string)posted["id"], order.BrokerId.Single());
+        }
+
+        [Test]
+        public void AnOrderThatNeverReachedAlpacaEndsInvalid()
+        {
+            _alpaca.Fail = request => request is { Method: "POST", Path: "/v2/orders" };
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-8");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
+            CollectionAssert.IsEmpty(_alpaca.Orders);
+            CollectionAssert.IsEmpty(order.BrokerId);
         }
 
         [Test]

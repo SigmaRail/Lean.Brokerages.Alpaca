@@ -19,6 +19,7 @@
  * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs);
  *   unreconciled, or dropped again meanwhile, the reconnect is not reported. Lean's own orders are known by client_order_id,
  *   and a call the stream dropped during reads its order back. A held order call that times out ends Invalid or false.
+ * Modified by SigmaRail: a new order whose request fails is looked up by client_order_id; it ends Invalid only if Alpaca hasn't it.
 */
 
 using System;
@@ -679,7 +680,8 @@ namespace QuantConnect.Brokerages.Alpaca
                     {
                         var orderRequest = order.CreateAlpacaOrder(order.AbsoluteQuantity, _symbolMapper, order.Type);
                         RememberClientOrderId(orderRequest.ClientOrderId, order);
-                        var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
+                        // SigmaRail: a request whose answer is lost is looked up (AlpacaBrokerage.Reconcile.cs)
+                        var response = PostOrderOrFindIt(orderRequest);
                         if (response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
                         {
                             OnOrderEvent(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, $"{nameof(AlpacaBrokerage)} Place Order Failed") { Status = Orders.OrderStatus.Invalid });
@@ -1239,7 +1241,8 @@ namespace QuantConnect.Brokerages.Alpaca
         {
             var orderRequest = crossZeroOrderRequest.LeanOrder.CreateAlpacaOrder(crossZeroOrderRequest.AbsoluteOrderQuantity, _symbolMapper, crossZeroOrderRequest.OrderType);
             RememberClientOrderId(orderRequest.ClientOrderId, crossZeroOrderRequest.LeanOrder);
-            var response = _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
+            // SigmaRail: a request whose answer is lost is looked up (AlpacaBrokerage.Reconcile.cs)
+            var response = PostOrderOrFindIt(orderRequest);
             if (response.OrderStatus == AlpacaMarket.OrderStatus.Rejected)
             {
                 return new CrossZeroOrderResponse(string.Empty, false);
@@ -1381,7 +1384,9 @@ namespace QuantConnect.Brokerages.Alpaca
                             }
                             if (OrderStreamDrops != drops)
                             {
-                                // dropped during the reconcile: the drop has asked for another reconnect
+                                // dropped during the reconcile. A drop before _connected was set asked for nothing, so ask here.
+                                _connected = false;
+                                _reconnectionResetEvent.Set();
                                 continue;
                             }
                             attempt = 0;

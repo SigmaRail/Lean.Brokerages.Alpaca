@@ -33,7 +33,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 
     /// <summary>
     /// A local HTTP and web socket server on a free loopback port that records every request it receives.
-    /// REST requests are answered by <see cref="Handler"/>, each text message on a web socket by <see cref="OnSocketMessage"/>.
+    /// REST requests are answered by <see cref="Handler"/> (status 0 closes the connection with no answer), each text message on a web socket by <see cref="OnSocketMessage"/>.
     /// </summary>
     public sealed class StubServer : IDisposable
     {
@@ -118,6 +118,12 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             }
 
             var (status, text) = Handler?.Invoke(received) ?? (404, "{\"message\":\"not found\"}");
+            if (status == 0)
+            {
+                // the answer is lost: the connection closes with none
+                context.Response.Abort();
+                return;
+            }
             var bytes = Encoding.UTF8.GetBytes(text);
             context.Response.StatusCode = status;
             context.Response.ContentType = "application/json";

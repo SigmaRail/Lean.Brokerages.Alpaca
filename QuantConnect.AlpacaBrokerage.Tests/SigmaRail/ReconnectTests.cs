@@ -329,6 +329,21 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         }
 
         [Test]
+        public void AClosedOrderLeavesNoClientOrderIdBehind()
+        {
+            var order = PlaceStop("v3:attach_stop:ord-9");
+            Assert.AreEqual(1, _brokerage.OwnClientOrderIdCount);
+            var id = Guid.Parse(order.BrokerId.Single());
+
+            // the stream's own updates, with no drop
+            _brokerage.HandleTradeUpdate(new TestTradeUpdate(TradeEvent.New, null, StubOrder(_alpaca.Orders[id], "0")));
+            _brokerage.HandleTradeUpdate(new TestTradeUpdate(TradeEvent.Canceled, null, StubOrder(_alpaca.Orders[id], "0")));
+
+            Assert.AreEqual(OrderStatus.Canceled, order.Status);
+            Assert.AreEqual(0, _brokerage.OwnClientOrderIdCount);
+        }
+
+        [Test]
         public void AnOrderDoneForTheDayStaysWorking()
         {
             var order = PlaceStop("v3:attach_stop:ord-5");

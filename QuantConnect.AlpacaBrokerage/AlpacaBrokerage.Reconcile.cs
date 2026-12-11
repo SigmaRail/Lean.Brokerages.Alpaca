@@ -51,7 +51,7 @@ namespace QuantConnect.Brokerages.Alpaca
         /// The Lean order of each client_order_id the brokerage sent, recorded before the request goes out. Every order and
         /// replace Lean sends carries one (<see cref="AlpacaClientOrderId"/>), so the reconcile knows Lean's own orders by
         /// identity, whatever the timing: an order whose request is still in flight has no brokerage id yet, and would
-        /// otherwise be taken for an order placed outside Lean. Entries of closed Lean orders are dropped at each reconcile.
+        /// otherwise be taken for an order placed outside Lean. An entry goes when its Lean order closes.
         /// </summary>
         private readonly ConcurrentDictionary<string, Order> _ownClientOrderIds = new();
 
@@ -67,6 +67,81 @@ namespace QuantConnect.Brokerages.Alpaca
         private readonly object _replayLock = new();
 
         private long OrderStreamDrops => Interlocked.Read(ref _orderStreamDrops);
+
+        /// <summary>
+        /// How many client_order_ids are recorded, for tests
+        /// </summary>
+        internal int OwnClientOrderIdCount => _ownClientOrderIds.Count;
+
+        /// <summary>
+        /// Drops the client_order_ids of Lean orders that closed with these events
+        /// </summary>
+        protected override void OnOrderEvents(List<OrderEvent> orderEvents)
+        {
+            base.OnOrderEvents(orderEvents);
+            foreach (var orderEvent in orderEvents)
+            {
+                if (orderEvent.Status.IsClosed())
+                {
+                    foreach (var entry in _ownClientOrderIds.Where(entry => entry.Value.Id == orderEvent.OrderId).ToList())
+                    {
+                        _ownClientOrderIds.TryRemove(entry.Key, out _);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Sends a new order. When the request fails, Alpaca may still have taken it: the answer can be lost on the way back,
+        /// or the client's retry refused as a repeated client_order_id. So the order is looked up by its client_order_id,
+        /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand.
+        /// </summary>
+        private IOrder PostOrderOrFindIt(OrderBase orderRequest)
+        {
+            try
+            {
+                return _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
+            }
+            catch (Exception ex) when (!string.IsNullOrEmpty(orderRequest.ClientOrderId))
+            {
+                var sent = FindByClientOrderId(orderRequest.ClientOrderId, ex);
+                if (sent == null)
+                {
+                    throw;
+                }
+                Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(PostOrderOrFindIt)}: the request for {orderRequest.ClientOrderId} failed ({ex.Message}), but Alpaca holds it as {sent.OrderId}");
+                return sent;
+            }
+        }
+
+        /// <summary>
+        /// Alpaca's order with this client_order_id, or null when Alpaca has none. Tried three times; if Alpaca can't be asked,
+        /// the order may or may not be working there, and the error says so.
+        /// </summary>
+        private IOrder FindByClientOrderId(string clientOrderId, Exception requestError)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return _tradingClient.GetOrderAsync(clientOrderId).SynchronouslyAwaitTaskResult();
+                }
+                catch (RestClientErrorException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    return null;
+                }
+                catch (Exception ex) when (attempt < 3)
+                {
+                    Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(FindByClientOrderId)}: {clientOrderId}: {ex.Message}");
+                    _cancellationTokenSource.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(attempt));
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException($"The order request failed ({requestError.Message}) and Alpaca could not be asked " +
+                        $"whether it took the order {clientOrderId} ({ex.Message}); it may be working at Alpaca.", requestError);
+                }
+            }
+        }
 
         /// <summary>
         /// Records the client_order_id of a request about to be sent for the Lean order
