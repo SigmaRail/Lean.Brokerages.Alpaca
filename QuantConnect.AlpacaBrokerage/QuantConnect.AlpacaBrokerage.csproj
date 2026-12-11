@@ -28,11 +28,15 @@
 	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="Newtonsoft.Json" Version="13.0.2" />
-		<PackageReference Include="QuantConnect.Brokerages" Version="2.5.*" />
-		<PackageReference Include="QuantConnect.Lean.Engine" Version="2.5.*" />
 		<!--Dependencies of Alpaca.Markets.dll ref: https://github.com/QuantConnect/alpaca-trade-api-csharp/blob/master/Alpaca.Markets/Alpaca.Markets.csproj-->
 		<PackageReference Include="Polly" Version="8.6.3" />
 		<PackageReference Include="MessagePack" Version="3.1.7" />
+	</ItemGroup>
+
+	<!-- Modified by SigmaRail: built against the SigmaRail/Lean checkout beside this one, not the QuantConnect.Lean.Engine and QuantConnect.Brokerages NuGet packages, so the brokerage matches the engine it runs in. -->
+	<ItemGroup>
+		<ProjectReference Include="..\..\Lean\Brokerages\QuantConnect.Brokerages.csproj" />
+		<ProjectReference Include="..\..\Lean\Engine\QuantConnect.Lean.Engine.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>
