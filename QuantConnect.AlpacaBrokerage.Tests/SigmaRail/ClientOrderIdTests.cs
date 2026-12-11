@@ -174,24 +174,24 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             Assert.AreEqual(2, Lookups(), "Alpaca was asked, and asked again after a pause, before its not-found stood");
         }
 
-        [TestCase(422, "{\"code\":42210000,\"message\":\"qty must be > 0\"}", "qty must be > 0")]
-        [TestCase(403, "{\"code\":40310000,\"message\":\"insufficient buying power\"}", "insufficient buying power")]
-        public void AnOrderAlpacaRefusesEndsInvalidAndNeverStopsTheAlgorithm(int status, string body, string reason)
+        [TestCase(422, "{\"code\":42210000,\"message\":\"qty must be > 0\"}")]
+        [TestCase(403, "{\"code\":40310000,\"message\":\"insufficient buying power\"}")]
+        public void ARefusedOrderAlpacaCannotBeAskedAboutStopsTheAlgorithm(int status, string body)
         {
-            // #916: Alpaca refused the order, so a lookup that then fails doesn't stop the algorithm: the order ends Invalid,
-            // with a warning that Alpaca couldn't be asked. The lookups fail here.
+            // #916 (the Architect's correction): a refusal may be of the client's resend of a request Alpaca took, so when
+            // the lookups fail nothing is known. As for a lost answer, the algorithm halts; the order doesn't end Invalid.
             _alpaca.Refuse = request => request is { Method: "POST", Path: "/v2/orders" } ? (status, body) : null;
             _alpaca.Fail = request => request.Path == "/v2/orders:by_client_order_id";
             var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-10");
 
-            Assert.IsTrue(_brokerage.PlaceOrder(order));
+            Assert.IsTrue(_brokerage.PlaceOrder(order), "Lean keeps the order: a false return would make it Invalid");
 
-            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
-            StringAssert.Contains(reason, _events.Last().Message);
-            Assert.AreEqual(3, Lookups(), "a refused order is still looked up, in case the refusal was of a resend");
-            Assert.IsFalse(_messages.Any(message => message.Type == BrokerageMessageType.Error), "the algorithm keeps running");
-            var warning = _messages.Single(message => message.Type == BrokerageMessageType.Warning && message.Code == "OrderRefusedUnconfirmed");
-            StringAssert.Contains(reason, warning.Message);
+            var error = _messages.SingleOrDefault(message => message.Type == BrokerageMessageType.Error);
+            Assert.IsNotNull(error, "an Error message stops the algorithm (DefaultBrokerageMessageHandler)");
+            Assert.AreEqual("OrderStateUnknown", error.Code);
+            CollectionAssert.IsEmpty(_events, "no Invalid: the order may be working at Alpaca");
+            Assert.AreEqual(3, Lookups());
+            Assert.AreEqual(1, _brokerage.OwnClientOrderIdCount, "the client id is kept, so the order is never taken for an outside one");
         }
 
         [Test]

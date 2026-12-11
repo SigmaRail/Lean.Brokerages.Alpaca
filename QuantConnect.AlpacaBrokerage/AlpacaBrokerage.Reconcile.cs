@@ -96,8 +96,7 @@ namespace QuantConnect.Brokerages.Alpaca
         /// or the client's retry refused as a repeated client_order_id. So the order is looked up by its client_order_id,
         /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand. A refusal
         /// (<see cref="IsRefusal"/>) is looked up too, since it may be of the client's resend of a request Alpaca took, but
-        /// without the wait for a slow request, and a lookup that fails after it ends the order Invalid rather than stopping
-        /// the algorithm over an order Alpaca most likely refused (#916).
+        /// one not-found answer stands, with no wait for a slow request under the stream lock (#916).
         /// </summary>
         private IOrder PostOrderOrFindIt(OrderBase orderRequest)
         {
@@ -140,8 +139,8 @@ namespace QuantConnect.Brokerages.Alpaca
         /// order's state is unknown: as ADR 0012 does for unknown state, the algorithm is stopped (an Error message, which
         /// LEAN's DefaultBrokerageMessageHandler turns into a runtime error) and <see cref="OrderStateUnknownException"/> is
         /// thrown. The order doesn't end Invalid, and its client_order_id is kept, so it is never taken for an outside order.
-        /// After a <paramref name="refused"/> request one not-found answer stands, and if Alpaca can't be asked the order
-        /// ends Invalid with a warning (<c>OrderRefusedUnconfirmed</c>), so a refusal never stops the algorithm (#916).
+        /// After a <paramref name="refused"/> request one not-found answer stands, with no wait (#916); if Alpaca can't be
+        /// asked, nothing is known, since the refusal may be of the client's resend of a request Alpaca took, so it halts too.
         /// </summary>
         private IOrder FindByClientOrderId(string clientOrderId, Exception requestError, bool refused)
         {
@@ -165,14 +164,6 @@ namespace QuantConnect.Brokerages.Alpaca
                 {
                     Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(FindByClientOrderId)}: {clientOrderId}: {ex.Message}");
                     _cancellationTokenSource.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(attempt));
-                }
-                catch (Exception ex) when (refused)
-                {
-                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "OrderRefusedUnconfirmed",
-                        $"Alpaca refused the order {clientOrderId} ({requestError.Message}) and could not be asked whether it " +
-                        $"holds it after all ({ex.Message}); it ends Invalid. If Alpaca took it, the reconcile after the order stream's " +
-                        "next reconnect reports it as an order placed outside Lean."));
-                    return null;
                 }
                 catch (Exception ex)
                 {
