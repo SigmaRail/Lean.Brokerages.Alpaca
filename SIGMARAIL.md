@@ -20,9 +20,13 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    QuantConnect's `modules/license/read` and stopped the engine without a QuantConnect subscription.
    The brokerage now needs no QuantConnect account, token or network call.
 3. The `alpaca-api-url` config key moves every Alpaca address to one host, for tests against a stub of Alpaca.
-   Empty, the brokerage uses Alpaca's own addresses.
-4. Each order and replace sends `client_order_id = {Lean tag}|{12-hex nonce}` (`AlpacaClientOrderId`).
+   It takes only a host on this machine or a container beside it. Empty, the brokerage uses Alpaca's own addresses.
+4. Each order and replace sends `client_order_id = {Lean tag}|{12-hex nonce}` (`AlpacaClientOrderId`). A tag
+   over 115 characters fails the order or the replace; nothing is sent.
 5. Open orders read from Alpaca get back the tag their `client_order_id` carries.
+6. After the order stream reconnects, Lean's open orders are brought up to date with Alpaca: the replaces, fills,
+   cancels, expiries and rejections whose trade updates were lost while it was down reach Lean as order events
+   (`AlpacaBrokerage.Reconcile.cs`).
 
 The tests for these are in `QuantConnect.AlpacaBrokerage.Tests/SigmaRail/`, category `SigmaRailOffline`.
 They need no Alpaca account. `.github/workflows/sigmarail.yml` runs them, and fails if a QuantConnect
