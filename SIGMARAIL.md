@@ -30,7 +30,9 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
    is in flight is never taken for one placed outside Lean, and the call reads its order back if the stream dropped
    meanwhile. A failed read is tried again. The reconnect is reported only once the open orders could be listed and
    the stream stayed up through the reconcile.
-7. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
+7. A new order whose request fails, its answer lost on the way back for example, is looked up by its
+   `client_order_id`: if Alpaca holds it, it is Submitted under Alpaca's id; it ends Invalid only if Alpaca has none.
+8. An order call held while the stream is down, and still held after 10 minutes, ends Invalid (a place) or returns
    false (an update or a cancel).
 
 The tests for these are in `QuantConnect.AlpacaBrokerage.Tests/SigmaRail/`, category `SigmaRailOffline`.
