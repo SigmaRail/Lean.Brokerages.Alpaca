@@ -19,7 +19,8 @@
  * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs);
  *   unreconciled, or dropped again meanwhile, the reconnect is not reported. Lean's own orders are known by client_order_id,
  *   and a call the stream dropped during reads its order back. A held order call that times out ends Invalid or false.
- * Modified by SigmaRail: a new order whose request fails is looked up by client_order_id; it ends Invalid only if Alpaca hasn't it.
+ * Modified by SigmaRail: a new order whose request fails is looked up by client_order_id; it ends Invalid only if Alpaca hasn't it,
+ *   and if Alpaca can't be asked the algorithm stops (ADR 0012).
 */
 
 using System;
@@ -698,6 +699,10 @@ namespace QuantConnect.Brokerages.Alpaca
                     // SigmaRail: a held order that was never sent ends, rather than stay New in Lean
                     OnOrderEvent(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, $"{nameof(AlpacaBrokerage)}: the order stream did not come back; the order was not sent") { Status = Orders.OrderStatus.Invalid });
                 }
+            }
+            catch (OrderStateUnknownException)
+            {
+                // SigmaRail: the algorithm is stopping (FindByClientOrderId); the order may be working at Alpaca, so it stays as it is
             }
             catch (Exception ex)
             {
@@ -1386,6 +1391,7 @@ namespace QuantConnect.Brokerages.Alpaca
                             {
                                 // dropped during the reconcile. A drop before _connected was set asked for nothing, so ask here.
                                 _connected = false;
+                                _orderStreamReadyEvent.Reset();
                                 _reconnectionResetEvent.Set();
                                 continue;
                             }

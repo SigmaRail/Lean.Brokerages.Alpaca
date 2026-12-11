@@ -40,6 +40,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         private StubAlpaca _alpaca;
         private AlpacaBrokerage _brokerage;
         private List<OrderEvent> _events;
+        private List<BrokerageMessageEvent> _messages;
         private SecurityProvider _securities;
 
         [SetUp]
@@ -53,6 +54,8 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             _brokerage = new AlpacaBrokerage("PKSTUBKEY", "stub-secret", null, true, new OrderProvider(), _securities);
             _events = new List<OrderEvent>();
             _brokerage.OrdersStatusChanged += (_, events) => _events.AddRange(events);
+            _messages = new List<BrokerageMessageEvent>();
+            _brokerage.Message += (_, message) => _messages.Add(message);
             _brokerage.Connect();
         }
 
@@ -168,6 +171,62 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
             CollectionAssert.IsEmpty(_alpaca.Orders);
             CollectionAssert.IsEmpty(order.BrokerId);
+            Assert.AreEqual(2, Lookups(), "Alpaca was asked, and asked again after a pause, before its not-found stood");
+        }
+
+        private int Lookups()
+        {
+            return _alpaca.Requests.Count(request => request.Path == "/v2/orders:by_client_order_id");
+        }
+
+        [Test]
+        public void AnOrderWhoseSlowRequestLandsAfterTheFirstLookupIsSubmitted()
+        {
+            // The POST's answer is lost, and Alpaca shows the order only after the first lookup: the slow request landed late.
+            _alpaca.LoseAnswer = request => request is { Method: "POST", Path: "/v2/orders" };
+            var lookups = 0;
+            JObject late = null;
+            _alpaca.Before = request =>
+            {
+                if (request.Path != "/v2/orders:by_client_order_id")
+                {
+                    return;
+                }
+                if (++lookups == 1)
+                {
+                    var id = _alpaca.Orders.Keys.Single();
+                    _alpaca.Orders.TryRemove(id, out late);
+                }
+                else if (late != null)
+                {
+                    _alpaca.Orders[Guid.Parse((string)late["id"])] = late;
+                }
+            };
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-10");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Submitted, _events.Last().Status, $"Alpaca holds the order; Lean says {_events.Last().Message}");
+            Assert.AreEqual((string)late["id"], order.BrokerId.Single());
+            Assert.AreEqual(2, lookups);
+        }
+
+        [Test]
+        public void AnOrderAlpacaCannotBeAskedAboutStopsTheAlgorithm()
+        {
+            // ADR 0012, as the Lead decided for #883: an order whose state is unknown halts the algorithm; it doesn't end Invalid.
+            _alpaca.LoseAnswer = request => request is { Method: "POST", Path: "/v2/orders" };
+            _alpaca.Fail = request => request.Path == "/v2/orders:by_client_order_id";
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-11");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order), "Lean keeps the order: a false return would make it Invalid");
+
+            var error = _messages.SingleOrDefault(message => message.Type == BrokerageMessageType.Error);
+            Assert.IsNotNull(error, "an Error message stops the algorithm (DefaultBrokerageMessageHandler)");
+            Assert.AreEqual("OrderStateUnknown", error.Code);
+            CollectionAssert.IsEmpty(_events, "no Invalid: the order may be working at Alpaca");
+            Assert.AreEqual(3, Lookups());
+            Assert.AreEqual(1, _brokerage.OwnClientOrderIdCount, "the client id is kept, so the order is never taken for an outside one");
         }
 
         [Test]

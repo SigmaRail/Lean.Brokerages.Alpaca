@@ -115,11 +115,20 @@ namespace QuantConnect.Brokerages.Alpaca
         }
 
         /// <summary>
-        /// Alpaca's order with this client_order_id, or null when Alpaca has none. Tried three times; if Alpaca can't be asked,
-        /// the order may or may not be working there, and the error says so.
+        /// How long a not-found answer waits before Alpaca is asked again: a slow request may still land
+        /// </summary>
+        internal TimeSpan NotFoundRecheckDelay { get; set; } = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// Alpaca's order with this client_order_id, or null when Alpaca has none: it answered not-found twice, a pause apart,
+        /// so a slow request has had time to land. A failed lookup is tried three times. If Alpaca still can't be asked, the
+        /// order's state is unknown: as ADR 0012 does for unknown state, the algorithm is stopped (an Error message, which
+        /// LEAN's DefaultBrokerageMessageHandler turns into a runtime error) and <see cref="OrderStateUnknownException"/> is
+        /// thrown. The order doesn't end Invalid, and its client_order_id is kept, so it is never taken for an outside order.
         /// </summary>
         private IOrder FindByClientOrderId(string clientOrderId, Exception requestError)
         {
+            var notFound = 0;
             for (var attempt = 1; ; attempt++)
             {
                 try
@@ -128,7 +137,12 @@ namespace QuantConnect.Brokerages.Alpaca
                 }
                 catch (RestClientErrorException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
                 {
-                    return null;
+                    if (++notFound == 2)
+                    {
+                        return null;
+                    }
+                    _cancellationTokenSource.Token.WaitHandle.WaitOne(NotFoundRecheckDelay);
+                    attempt--; // a not-found answer isn't a failed lookup
                 }
                 catch (Exception ex) when (attempt < 3)
                 {
@@ -137,9 +151,22 @@ namespace QuantConnect.Brokerages.Alpaca
                 }
                 catch (Exception ex)
                 {
-                    throw new InvalidOperationException($"The order request failed ({requestError.Message}) and Alpaca could not be asked " +
-                        $"whether it took the order {clientOrderId} ({ex.Message}); it may be working at Alpaca.", requestError);
+                    var message = $"The order request failed ({requestError.Message}) and Alpaca could not be asked whether it took " +
+                        $"the order {clientOrderId} ({ex.Message}); it may be working at Alpaca, so the algorithm stops.";
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, "OrderStateUnknown", message));
+                    throw new OrderStateUnknownException(message, requestError);
                 }
+            }
+        }
+
+        /// <summary>
+        /// An order request failed and Alpaca could not be asked whether it took the order. The algorithm has been stopped;
+        /// the order is left as it is, neither Invalid nor forgotten.
+        /// </summary>
+        internal sealed class OrderStateUnknownException : Exception
+        {
+            public OrderStateUnknownException(string message, Exception inner) : base(message, inner)
+            {
             }
         }
 

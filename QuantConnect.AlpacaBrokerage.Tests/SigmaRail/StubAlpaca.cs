@@ -68,6 +68,11 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         public Func<StubRequest, bool> Fail { get; set; } = _ => false;
 
         /// <summary>
+        /// Called with each REST request before it is answered
+        /// </summary>
+        public Action<StubRequest> Before { get; set; } = _ => { };
+
+        /// <summary>
         /// Whether a request takes effect and then loses its answer, as when the connection drops on the way back
         /// </summary>
         public Func<StubRequest, bool> LoseAnswer { get; set; } = _ => false;
@@ -86,6 +91,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 
         private (int, string) Answer(StubRequest request)
         {
+            Before(request);
             Thread.Sleep(DelayBefore(request));
             if (Fail(request))
             {
