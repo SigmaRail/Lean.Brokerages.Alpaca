@@ -94,7 +94,9 @@ namespace QuantConnect.Brokerages.Alpaca
         /// <summary>
         /// Sends a new order. When the request fails, Alpaca may still have taken it: the answer can be lost on the way back,
         /// or the client's retry refused as a repeated client_order_id. So the order is looked up by its client_order_id,
-        /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand.
+        /// and Alpaca's order is returned if it has one; only if it hasn't does the original error stand. A definite refusal
+        /// (<see cref="IsDefiniteRefusal"/>) isn't looked up: Alpaca didn't take the order, and a lookup that then failed
+        /// would stop the algorithm over it (#916).
         /// </summary>
         private IOrder PostOrderOrFindIt(OrderBase orderRequest)
         {
@@ -102,7 +104,7 @@ namespace QuantConnect.Brokerages.Alpaca
             {
                 return _tradingClient.PostOrderAsync(orderRequest).SynchronouslyAwaitTaskResult();
             }
-            catch (Exception ex) when (!string.IsNullOrEmpty(orderRequest.ClientOrderId))
+            catch (Exception ex) when (!string.IsNullOrEmpty(orderRequest.ClientOrderId) && !IsDefiniteRefusal(ex))
             {
                 var sent = FindByClientOrderId(orderRequest.ClientOrderId, ex);
                 if (sent == null)
@@ -112,6 +114,19 @@ namespace QuantConnect.Brokerages.Alpaca
                 Log.Trace($"{nameof(AlpacaBrokerage)}.{nameof(PostOrderOrFindIt)}: the request for {orderRequest.ClientOrderId} failed ({ex.Message}), but Alpaca holds it as {sent.OrderId}");
                 return sent;
             }
+        }
+
+        /// <summary>
+        /// Whether a failed order request is Alpaca refusing the order, so it didn't take it: a 4xx answer (a 422 or 403, say).
+        /// Not a 408 (the request timed out) or a 429 (too many requests, which the client resends), and not a refusal of the
+        /// client_order_id as a repeat: the client resends a request whose answer it lost after a timed-out socket or a 503,
+        /// and Alpaca refuses the resend so although it took the first.
+        /// </summary>
+        internal static bool IsDefiniteRefusal(Exception requestError)
+        {
+            return requestError is RestClientErrorException refusal
+                && (int?)refusal.HttpStatusCode is >= 400 and < 500 and not 408 and not 429
+                && (refusal.Message ?? string.Empty).IndexOf("client_order_id", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
         /// <summary>

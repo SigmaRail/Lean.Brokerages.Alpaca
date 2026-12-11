@@ -174,6 +174,66 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             Assert.AreEqual(2, Lookups(), "Alpaca was asked, and asked again after a pause, before its not-found stood");
         }
 
+        [TestCase(422, "{\"code\":42210000,\"message\":\"qty must be > 0\"}", "qty must be > 0")]
+        [TestCase(403, "{\"code\":40310000,\"message\":\"insufficient buying power\"}", "insufficient buying power")]
+        public void AnOrderAlpacaRefusesEndsInvalidWithoutALookup(int status, string body, string reason)
+        {
+            // #916: a definite refusal means Alpaca didn't take the order, so it isn't looked up and nothing waits. A lookup
+            // that then failed would stop the algorithm over an order Alpaca refused: lookups fail here, so one would show.
+            _alpaca.Refuse = request => request is { Method: "POST", Path: "/v2/orders" } ? (status, body) : null;
+            _alpaca.Fail = request => request.Path == "/v2/orders:by_client_order_id";
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-10");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
+            StringAssert.Contains(reason, _events.Last().Message);
+            Assert.AreEqual(0, Lookups(), "a refused order isn't looked up");
+            Assert.IsFalse(_messages.Any(message => message.Type == BrokerageMessageType.Error), "the algorithm keeps running");
+        }
+
+        [Test]
+        public void AnOrderRefusedAsARepeatedClientOrderIdIsLookedUp()
+        {
+            // The client resends a request whose answer it lost (a timed-out socket, a 503), and Alpaca refuses the resend
+            // as a repeated client_order_id although it took the first: that refusal doesn't say Alpaca hasn't the order.
+            _alpaca.Refuse = request =>
+            {
+                if (request is not { Method: "POST", Path: "/v2/orders" })
+                {
+                    return null;
+                }
+                var sent = JObject.Parse(request.Body);
+                var taken = StubAlpaca.Order(Guid.NewGuid(), (string)sent["client_order_id"], (string)sent["symbol"],
+                    (string)sent["qty"], (string)sent["side"], (string)sent["type"], stopPrice: (string)sent["stop_price"]);
+                _alpaca.Orders[(Guid)taken["id"]] = taken;
+                return (422, "{\"code\":40010001,\"message\":\"client_order_id must be unique\"}");
+            };
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-11");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Submitted, _events.Last().Status, $"Alpaca holds the order; Lean says {_events.Last().Message}");
+            Assert.AreEqual(_alpaca.Orders.Keys.Single().ToString(), order.BrokerId.Single());
+            Assert.AreEqual(1, Lookups());
+        }
+
+        [TestCase(408)]
+        [TestCase(502)]
+        public void AnOrderWhoseAnswerSaysNothingDefiniteIsLookedUp(int status)
+        {
+            // A timeout or a server error doesn't say whether Alpaca took the order: it is looked up, and not-found stands.
+            _alpaca.Refuse = request => request is { Method: "POST", Path: "/v2/orders" }
+                ? (status, "{\"code\":" + status + "10000,\"message\":\"try again\"}")
+                : null;
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:attach_stop:ord-12");
+
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
+            Assert.AreEqual(2, Lookups());
+        }
+
         private int Lookups()
         {
             return _alpaca.Requests.Count(request => request.Path == "/v2/orders:by_client_order_id");
