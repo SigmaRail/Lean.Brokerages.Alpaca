@@ -14,6 +14,7 @@
  *
  * Modified by SigmaRail: subscription check removed.
  * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
+ * Modified by SigmaRail: open orders get back the Lean tag their client_order_id carries (AlpacaClientOrderId).
 */
 
 using System;
@@ -467,6 +468,8 @@ namespace QuantConnect.Brokerages.Alpaca
             var leanSymbol = _symbolMapper.GetLeanSymbol(brokerageOrder.AssetClass, brokerageOrder.Symbol);
             var quantity = brokerageOrder.OrderSide == OrderSide.Buy ? brokerageOrder.Quantity.Value : decimal.Negate(brokerageOrder.Quantity.Value);
 
+            // SigmaRail: the tag the client_order_id carries, see AlpacaClientOrderId
+            var tag = AlpacaClientOrderId.TagOf(brokerageOrder.ClientOrderId);
             var leanOrder = default(Order);
             switch (brokerageOrder.OrderType)
             {
@@ -475,29 +478,29 @@ namespace QuantConnect.Brokerages.Alpaca
                     switch (brokerageOrder.TimeInForce)
                     {
                         case AlpacaMarket.TimeInForce.Opg:
-                            leanOrder = new MarketOnOpenOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                            leanOrder = new MarketOnOpenOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                             break;
                         case AlpacaMarket.TimeInForce.Cls:
-                            leanOrder = new MarketOnCloseOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                            leanOrder = new MarketOnCloseOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                             break;
                         default:
-                            leanOrder = new Orders.MarketOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                            leanOrder = new Orders.MarketOrder(leanSymbol, quantity, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                             break;
                     }
                     break;
                 case AlpacaMarket.OrderType.Limit:
-                    leanOrder = new Orders.LimitOrder(leanSymbol, quantity, brokerageOrder.LimitPrice.Value, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                    leanOrder = new Orders.LimitOrder(leanSymbol, quantity, brokerageOrder.LimitPrice.Value, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                     break;
                 case AlpacaMarket.OrderType.Stop:
-                    leanOrder = new StopMarketOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                    leanOrder = new StopMarketOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                     break;
                 case AlpacaMarket.OrderType.StopLimit:
-                    leanOrder = new Orders.StopLimitOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, brokerageOrder.LimitPrice.Value, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                    leanOrder = new Orders.StopLimitOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, brokerageOrder.LimitPrice.Value, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                     break;
                 case AlpacaMarket.OrderType.TrailingStop:
                     var trailingAsPercent = brokerageOrder.TrailOffsetInPercent.HasValue ? true : false;
                     var trailingAmount = brokerageOrder.TrailOffsetInPercent.HasValue ? brokerageOrder.TrailOffsetInPercent.Value / 100m : brokerageOrder.TrailOffsetInDollars.Value;
-                    leanOrder = new Orders.TrailingStopOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, trailingAmount, trailingAsPercent, brokerageOrder.SubmittedAtUtc.Value, properties: orderProperties);
+                    leanOrder = new Orders.TrailingStopOrder(leanSymbol, quantity, brokerageOrder.StopPrice.Value, trailingAmount, trailingAsPercent, brokerageOrder.SubmittedAtUtc.Value, tag: tag, properties: orderProperties);
                     break;
                 default:
                     throw new NotSupportedException($"The Order type '{brokerageOrder.OrderType}' is not supported.");
