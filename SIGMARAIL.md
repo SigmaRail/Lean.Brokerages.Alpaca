@@ -26,7 +26,8 @@ Each change is its own commit whose subject starts with `SigmaRail:`, and every 
 5. Open orders read from Alpaca get back the tag their `client_order_id` carries.
 6. After the order stream reconnects, Lean's open orders are brought up to date with Alpaca: the replaces, fills,
    cancels, expiries and rejections whose trade updates were lost while it was down reach Lean as order events
-   (`AlpacaBrokerage.Reconcile.cs`).
+   (`AlpacaBrokerage.Reconcile.cs`). Order operations wait for it. A failed read is tried again; while Alpaca can't
+   be read, the reconnect is not reported.
 
 The tests for these are in `QuantConnect.AlpacaBrokerage.Tests/SigmaRail/`, category `SigmaRailOffline`.
 They need no Alpaca account. `.github/workflows/sigmarail.yml` runs them, and fails if a QuantConnect
