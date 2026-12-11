@@ -15,6 +15,7 @@
  * Modified by SigmaRail: subscription check removed.
  * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
  * Modified by SigmaRail: open orders get back the Lean tag their client_order_id carries (AlpacaClientOrderId).
+ * Modified by SigmaRail: an update whose tag is too long for a client_order_id fails, with nothing sent.
  * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs).
 */
 
@@ -1101,7 +1102,17 @@ namespace QuantConnect.Brokerages.Alpaca
             }
 
             var brokerageOrderId = order.BrokerId.Last();
-            var changeOrderRequest = order.CreateAlpacaChangeOrder(brokerageOrderId, orderQuantity);
+            ChangeOrderRequest changeOrderRequest;
+            try
+            {
+                changeOrderRequest = order.CreateAlpacaChangeOrder(brokerageOrderId, orderQuantity);
+            }
+            catch (ArgumentException ex)
+            {
+                // SigmaRail: a tag too long for a client_order_id (AlpacaClientOrderId)
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "UpdateOrderFailed", $"Failed to update the order {order.Id} (BrokerId: {brokerageOrderId}): {ex.Message}"));
+                return false;
+            }
             var isOrderUpdated = false;
             try
             {

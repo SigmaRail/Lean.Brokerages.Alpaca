@@ -22,7 +22,8 @@ namespace QuantConnect.Brokerages.Alpaca
     /// Carries a Lean order's tag in Alpaca's client_order_id, so the tag can be read back from Alpaca, for example
     /// when open orders are restored after a restart. Alpaca refuses a client_order_id it has seen before, and one tag
     /// can be on many orders and on every replace of an order, so each request gets the tag, a separator and a fresh
-    /// nonce: <c>{tag}|{12 hex digits}</c>, at most 128 characters, Alpaca's limit. A longer tag is cut to fit.
+    /// nonce: <c>{tag}|{12 hex digits}</c>, at most 128 characters, Alpaca's limit. A tag longer than <see cref="MaxTagLength"/>
+    /// is refused rather than cut: a cut tag would come back as another tag.
     /// </summary>
     public static class AlpacaClientOrderId
     {
@@ -33,21 +34,26 @@ namespace QuantConnect.Brokerages.Alpaca
 
         private const char Separator = '|';
         private const int NonceLength = 12;
+
+        /// <summary>
+        /// The longest tag a client_order_id can carry
+        /// </summary>
+        public const int MaxTagLength = MaxLength - NonceLength - 1;
         private static readonly Regex Pattern = new(@"^(?<tag>.*)\|[0-9a-f]{12}$", RegexOptions.Compiled | RegexOptions.Singleline);
 
         /// <summary>
         /// A new client_order_id for an order with this tag, or null for an order with no tag, which leaves the id to Alpaca
         /// </summary>
+        /// <exception cref="ArgumentException">The tag is longer than <see cref="MaxTagLength"/>.</exception>
         public static string For(string tag)
         {
             if (string.IsNullOrEmpty(tag))
             {
                 return null;
             }
-            var room = MaxLength - NonceLength - 1;
-            if (tag.Length > room)
+            if (tag.Length > MaxTagLength)
             {
-                tag = tag[..room];
+                throw new ArgumentException($"The order's tag is {tag.Length} characters; Alpaca's client_order_id carries at most {MaxTagLength}.", nameof(tag));
             }
             return $"{tag}{Separator}{Guid.NewGuid().ToString("N")[..NonceLength]}";
         }

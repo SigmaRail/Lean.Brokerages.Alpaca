@@ -22,6 +22,7 @@ using QuantConnect.Configuration;
 using QuantConnect.Tests.Brokerages;
 using System.Collections.Generic;
 using StringAssert = NUnit.Framework.Legacy.StringAssert;
+using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 
 namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
 {
@@ -117,13 +118,39 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         }
 
         [Test]
-        public void ALongTagIsCutToFitAlpacasLimit()
+        public void ATagThatFillsAlpacasLimitIsCarriedWhole()
         {
-            PlaceStop("v3:" + new string('x', 200));
+            var tag = "v3:" + new string('x', 112);
+            PlaceStop(tag);
 
             var clientOrderId = (string)Posted("POST").Single()["client_order_id"];
-            Assert.LessOrEqual(clientOrderId.Length, 128);
-            StringAssert.StartsWith("v3:xxx", clientOrderId);
+            Assert.AreEqual(128, clientOrderId.Length);
+            Assert.AreEqual(tag, AlpacaClientOrderId.TagOf(clientOrderId));
+        }
+
+        [Test]
+        public void ATooLongTagFailsTheOrderAndSendsNothing()
+        {
+            var order = new StopMarketOrder(Aapl, 10, 195m, DateTime.UtcNow, "v3:" + new string('x', 113));
+            Assert.IsTrue(_brokerage.PlaceOrder(order));
+
+            Assert.AreEqual(OrderStatus.Invalid, _events.Last().Status);
+            StringAssert.Contains("115", _events.Last().Message);
+            CollectionAssert.IsEmpty(Posted("POST"));
+        }
+
+        [Test]
+        public void ATooLongTagOnAReplaceFailsTheReplaceAndSendsNothing()
+        {
+            var order = PlaceStop("v3:attach_stop:ord-4");
+            var messages = new List<BrokerageMessageEvent>();
+            _brokerage.Message += (_, message) => messages.Add(message);
+            order.ApplyUpdateOrderRequest(new UpdateOrderRequest(DateTime.UtcNow, order.Id, new UpdateOrderFields { Tag = "v3:" + new string('x', 113) }));
+
+            Assert.IsFalse(_brokerage.UpdateOrder(order));
+
+            CollectionAssert.IsEmpty(Posted("PATCH"));
+            StringAssert.Contains("115", messages.Single(message => message.Type == BrokerageMessageType.Warning).Message);
         }
     }
 }
