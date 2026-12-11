@@ -47,13 +47,13 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
         public ConcurrentDictionary<Guid, JObject> Orders { get; } = new();
 
         /// <summary>
-        /// The orders the stub reports as open; by default the accepted orders that are not replaced
+        /// The orders the stub reports as open; by default the accepted orders that are still new or partly filled
         /// </summary>
         public Func<IEnumerable<JObject>> OpenOrders { get; set; }
 
         public StubAlpaca()
         {
-            OpenOrders = () => Orders.Values.Where(order => (string)order["status"] == "new");
+            OpenOrders = () => Orders.Values.Where(order => (string)order["status"] is "new" or "accepted" or "partially_filled");
             _server.Handler = Answer;
             _server.OnSocketMessage = AnswerSocket;
         }
@@ -72,6 +72,12 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 case ("POST", "/v2/orders"):
                     return (200, Accept(JObject.Parse(request.Body), replaces: null).ToString(Formatting.None));
             }
+            if (request.Method == "GET" && request.Path.StartsWith("/v2/orders/"))
+            {
+                return Orders.TryGetValue(Guid.Parse(request.Path["/v2/orders/".Length..]), out var known)
+                    ? (200, known.ToString(Formatting.None))
+                    : (404, "{\"code\":40410000,\"message\":\"order not found\"}");
+            }
             if (request.Method == "PATCH" && request.Path.StartsWith("/v2/orders/"))
             {
                 var replaced = Guid.Parse(request.Path["/v2/orders/".Length..]);
@@ -85,8 +91,10 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 {
                     fields[property.Name] = property.Value;
                 }
+                var replacing = Accept(fields, replaces: replaced);
                 original["status"] = "replaced";
-                return (200, Accept(fields, replaces: replaced).ToString(Formatting.None));
+                original["replaced_by"] = replacing["id"];
+                return (200, replacing.ToString(Formatting.None));
             }
             return (404, "{\"code\":40410000,\"message\":\"not found\"}");
         }
@@ -202,6 +210,25 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 ["options_approved_level"] = 0,
                 ["options_trading_level"] = 0
             }.ToString(Formatting.None);
+        }
+
+        /// <summary>
+        /// Drops the trade update stream, as a lost connection would; the brokerage reconnects
+        /// </summary>
+        public void DropStream() => _server.DropSockets();
+
+        /// <summary>
+        /// Changes an accepted order the way Alpaca would, without sending its trade update
+        /// </summary>
+        public void Change(Guid id, string status, string filledQuantity = null, string averageFillPrice = null)
+        {
+            var order = Orders[id];
+            order["status"] = status;
+            if (filledQuantity != null)
+            {
+                order["filled_qty"] = filledQuantity;
+                order["filled_avg_price"] = averageFillPrice;
+            }
         }
 
         public void Dispose() => _server.Dispose();

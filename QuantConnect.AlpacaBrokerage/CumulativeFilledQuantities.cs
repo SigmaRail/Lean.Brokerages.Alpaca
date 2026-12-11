@@ -11,6 +11,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified by SigmaRail: PeekFill, for the orders read back after a reconnect (AlpacaBrokerage.Reconcile.cs).
 */
 
 using System;
@@ -79,6 +81,24 @@ namespace QuantConnect.Brokerages.Alpaca
             // the average covers everything filled so far, taking out the value filled before leaves the price of the new quantity
             var fillPrice = (filledQuantity * averageFillPrice - previous.Quantity * previous.AveragePrice) / fillQuantity;
             return (fillQuantity, fillPrice);
+        }
+
+        /// <summary>
+        /// SigmaRail: the quantity and price <see cref="GetFill"/> would book for the order now, without storing anything:
+        /// what filled since the last update Lean booked, and the average price of that part.
+        /// </summary>
+        /// <param name="brokerageOrder">The Alpaca order as read back from Alpaca.</param>
+        /// <returns>The quantity not yet booked, zero when there is none, and its price.</returns>
+        public (decimal Quantity, decimal Price) PeekFill(IOrder brokerageOrder)
+        {
+            _filledByBrokerageOrderId.TryGetValue(brokerageOrder.OrderId, out var previous);
+            var (filledQuantity, averageFillPrice) = GetFilled(brokerageOrder);
+            var fillQuantity = filledQuantity - previous.Quantity;
+            if (fillQuantity == 0 || Math.Abs(filledQuantity) < Math.Abs(previous.Quantity))
+            {
+                return (0, averageFillPrice);
+            }
+            return (fillQuantity, (filledQuantity * averageFillPrice - previous.Quantity * previous.AveragePrice) / fillQuantity);
         }
 
         /// <summary>

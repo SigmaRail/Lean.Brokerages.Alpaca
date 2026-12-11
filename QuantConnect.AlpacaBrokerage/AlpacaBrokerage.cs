@@ -15,6 +15,7 @@
  * Modified by SigmaRail: subscription check removed.
  * Modified by SigmaRail: Alpaca's addresses come from AlpacaApiAddress (config key alpaca-api-url).
  * Modified by SigmaRail: open orders get back the Lean tag their client_order_id carries (AlpacaClientOrderId).
+ * Modified by SigmaRail: after a reconnect, Lean's open orders are brought up to date with Alpaca (AlpacaBrokerage.Reconcile.cs).
 */
 
 using System;
@@ -938,6 +939,8 @@ namespace QuantConnect.Brokerages.Alpaca
                                 }
                                 _duplicationExecutionOrderIdByBrokerageOrderId[replacedBrokerageOrderId] = [];
                                 _cumulativeFilledQuantities.Replace(obj.Order);
+                                // SigmaRail: a reconcile after a reconnect does not report this replace again
+                                _reportedReplaces[obj.Order.OrderId] = true;
                             }
 
                             if (!_tradeEventReason.TryGetValue(obj.Event, out var message))
@@ -1313,6 +1316,8 @@ namespace QuantConnect.Brokerages.Alpaca
                                 Subscribe(symbols);
                             }
                             attempt = 0;
+                            // SigmaRail: the trade updates sent while the stream was down are lost, see AlpacaBrokerage.Reconcile.cs
+                            ReconcileOrders();
                             // let consumers know we are reconnected, avoid lean killing us
                             OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Reconnect, "Reconnected", "Brokerage Reconnected"));
                         }

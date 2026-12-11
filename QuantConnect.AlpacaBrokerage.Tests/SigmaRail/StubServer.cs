@@ -39,6 +39,7 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
     {
         private readonly HttpListener _listener = new();
         private readonly CancellationTokenSource _stop = new();
+        private readonly ConcurrentDictionary<WebSocket, bool> _sockets = new();
 
         /// <summary>
         /// The server's address, for example http://127.0.0.1:5123/
@@ -104,7 +105,15 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
             if (request.IsWebSocketRequest)
             {
                 var socket = (await context.AcceptWebSocketAsync(null)).WebSocket;
-                await ServeSocket(socket);
+                _sockets[socket] = true;
+                try
+                {
+                    await ServeSocket(socket);
+                }
+                finally
+                {
+                    _sockets.TryRemove(socket, out _);
+                }
                 return;
             }
 
@@ -146,6 +155,24 @@ namespace QuantConnect.Brokerages.Alpaca.Tests.SigmaRail
                 if (reply != null)
                 {
                     await socket.SendAsync(Encoding.UTF8.GetBytes(reply), WebSocketMessageType.Text, true, _stop.Token);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Closes every open web socket from the server's side, as a dropped connection would
+        /// </summary>
+        public void DropSockets()
+        {
+            foreach (var socket in _sockets.Keys)
+            {
+                try
+                {
+                    socket.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "dropped", CancellationToken.None).Wait(TimeSpan.FromSeconds(5));
+                }
+                catch (Exception)
+                {
+                    // already closed
                 }
             }
         }
